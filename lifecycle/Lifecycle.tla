@@ -1,0 +1,758 @@
+---------------------------- MODULE Lifecycle ----------------------------
+(***************************************************************************)
+(* A model of a model's whole life across three layers, from the pool      *)
+(* down to the native context, at a coarser grain than the specs of each   *)
+(* layer (pool, admission, batch).  Those specs model their                *)
+(* neighbours as simple stand-ins; this one joins the real steps:          *)
+(*                                                                         *)
+(*   sdk/pool/engine      Pool.Acquire, the shared load (beginLoad,        *)
+(*                        reserveWithEviction, evictOneIdle, loader Load   *)
+(*                        and Validate, storeLoaded), Pool.Invalidate and  *)
+(*                        idle expiry, Pool.Shutdown, the eviction         *)
+(*                        callback (eviction, restoreAfterFailedEviction), *)
+(*                        resman.Reserve and Release.                      *)
+(*   sdk/kronk/pool       Pool.AquireModel passes Acquire through; the     *)
+(*                        handle it returns is not a lease.  The engine's  *)
+(*                        callback calls Kronk.Unload with a context that  *)
+(*                        has a 5 second deadline (eviction), and the      *)
+(*                        failed-validation path calls it with a context   *)
+(*                        that has none, so Unload adds 5 seconds.         *)
+(*   sdk/kronk            Kronk.Unload, acquireAdmission,                  *)
+(*                        releaseAdmission, nonStreaming, streaming (the   *)
+(*                        forwarding goroutine).                           *)
+(*   sdk/kronk/model      Model.chatStreaming (Model.activeStreams), the   *)
+(*                        end of a model stream (finishSlot, failJob,      *)
+(*                        drainSlots), Model.Unload with batchEngine.stop. *)
+(*                                                                         *)
+(* Actors: clients that Acquire a key and then run one request (sync or    *)
+(* stream) on the handle; one shared-load goroutine per key; one eviction  *)
+(* callback per handle (otter runs OnDeletion on a new goroutine); and     *)
+(* Shutdown.  Invalidate and idle expiry, cancellation and the timers are  *)
+(* environment actions; a timer that can fire is enabled by a named        *)
+(* CONSTANT.                                                               *)
+(*                                                                         *)
+(* Each action is one step that no other goroutine can split.  These are   *)
+(* coarser than the Go code; each merged step's intermediate state is      *)
+(* seen only by the goroutine that runs it, except where noted:            *)
+(*   - LoadRun: loader.Load, Validate (and the Unload of a rejected        *)
+(*     handle) and storeLoaded, with the cache.Invalidate that follows a   *)
+(*     store during shutdown.  The handle is unpublished until stored.     *)
+(*     storeLoaded publishes the ticket, the cache entry and itemsInPool   *)
+(*     in three writes other goroutines can read one by one; the merge     *)
+(*     hides a counter that briefly lags the cache, which matters only     *)
+(*     when Budget > MaxItems (issue #1301, PoolEngineKnown.cfg).          *)
+(*   - UnloadMark: the flag is set, the mutex released and Model.Unload    *)
+(*     begins batchEngine.stop.  Admission is refused from the flag on.    *)
+(*   - UnloadFree: batchEngine.stop returns, the wait for                  *)
+(*     Model.activeStreams ends, the native context is freed and the       *)
+(*     eviction error is cleared.                                          *)
+(*   - Release of a permit and of Kronk.activeStreams is one step          *)
+(*     (admission splits them); so is the forwarding goroutine's           *)
+(*     release and close.                                                  *)
+(*   - Restore: cache.Set and setEvictionError.  Another goroutine can     *)
+(*     see the entry back without the error for a moment; that only        *)
+(*     delays a waiter's error.                                            *)
+(*                                                                         *)
+(* A handle is "live" (loaded, shutdownFlag false), "marked"               *)
+(* (shutdownFlag true, native context not freed; batchEngine.stop has      *)
+(* been called, so its engine is stopped) or "freed".  A model stream      *)
+(* that the engine ends while stopped and not cancelled may lose its       *)
+(* terminal response (TerminalBeforeCloseOnStop, BatchEngineKnown.cfg);    *)
+(* this spec lets that happen and checks whether a client can see it.      *)
+(*                                                                         *)
+(* Left out on purpose: tokens, slots, queues and IMC (batch and           *)
+(* imc cover them); the split of acquireAdmission and of the stream        *)
+(* wrapper into single atomic steps, panics, and a consumer that stops     *)
+(* reading without cancelling (admission covers all three); a              *)
+(* request that fails in prepareChat; GPU devices and sizes (every model   *)
+(* costs 1 of Budget);                                                     *)
+(* the eviction policy's preference (any idle entry may be chosen);        *)
+(* InvalidateSync; cache overflow and CauseReplacement events (the cache   *)
+(* never holds more than Budget = MaxItems entries here, and               *)
+(* RestoreFindsSlotFree checks that a restore never replaces an entry);    *)
+(* Shutdown's 45 second timeout (it can only turn a hang into an error,    *)
+(* and ShutdownEnds checks that no hang needs it); the speech, decision    *)
+(* and sequence-batch engines; and direct callers of Model that bypass     *)
+(* Kronk.  Handles are numbered 1..MaxLoads; a load beyond that fails as   *)
+(* loader.Load can.                                                        *)
+(*                                                                         *)
+(* Run:  the command is at the top of Lifecycle.cfg and LifecycleLive.cfg  *)
+(***************************************************************************)
+EXTENDS Integers, FiniteSets
+
+CONSTANTS
+    Keys,             \* model keys
+    Clients,          \* callers of Acquire that then run one request
+    NoKey,
+    MaxItems,         \* Config.MaxItems
+    Budget,           \* the resource manager's budget; every model costs 1
+    Capacity,         \* cap(krn.admissionCh)
+    MaxLoads,         \* native handles created in one behaviour
+    MaxAttempts,      \* maxAttempts in reserveWithEviction (64 in the code)
+    UnloadDeadline,   \* TRUE: the 5 s context of an eviction's Unload can end first
+    ValidateCanFail,  \* TRUE: Validate can reject a loaded handle
+    Timeouts,         \* TRUE: the admission timeout and evictOneIdle's 60 s wait can fire
+    CanCancel,        \* TRUE: a request's context can end while it waits for a permit or streams
+    AcquireCanCancel  \* TRUE: a caller's context can end while it waits for a shared load
+
+ASSUME /\ MaxItems \in Nat \ {0}
+       /\ Budget \in Nat \ {0}
+       /\ Capacity \in Nat \ {0}
+       /\ MaxLoads \in Nat \ {0}
+       /\ MaxAttempts \in Nat \ {0}
+       /\ UnloadDeadline \in BOOLEAN
+       /\ ValidateCanFail \in BOOLEAN
+       /\ Timeouts \in BOOLEAN
+       /\ CanCancel \in BOOLEAN
+       /\ AcquireCanCancel \in BOOLEAN
+       /\ NoKey \notin Keys
+
+Handles == 1..MaxLoads
+NoH == 0
+
+VARIABLES
+    \* The pool engine.
+    cache,      \* cache[k]: the handle the cache returns for k, or NoH
+    reserved,   \* keys with a resman reservation
+    tickets,    \* keys in Pool.tickets
+    items,      \* Pool.itemsInPool
+    evErr,      \* evErr[k]: Pool.evictionErrs has an entry for k
+    shut,       \* Pool.shuttingDown
+    spc,        \* where Shutdown is
+    lpc,        \* lpc[k]: where the shared load of k is (singleflight)
+    victim,     \* victim[k]: the entry the load of k waits to see evicted
+    tries,      \* tries[k]: evictions the load of k has waited for
+    nextH,      \* the number the next loaded handle gets
+    \* One handle (Kronk, Model and its batch engine).
+    hkey,       \* hkey[h]: the key h was loaded for
+    hst,        \* hst[h]: "none", "live", "marked" or "freed"
+    evc,        \* evc[h]: where the eviction callback for h is
+    \* One client.
+    pc,         \* pc[c]: where client c is
+    key,        \* key[c]: the key c asked for
+    hh,         \* hh[c]: the handle c holds
+    shape,      \* shape[c]: "sync" or "stream"
+    cancelled,  \* cancelled[c]: c's context is done
+    mstream,    \* mstream[c]: the model runs a stream for c (Model.activeStreams)
+    mterm,      \* mterm[c]: the model's stream for c ended with a terminal response
+    \* History, for the rules.
+    silent,     \* a stream that was not cancelled closed without a terminal response
+    dup         \* a shared load failed with resman.ErrDuplicateKey
+
+poolVars   == <<cache, reserved, tickets, items, evErr, shut, spc>>
+loadVars   == <<lpc, victim, tries, nextH>>
+handleVars == <<hkey, hst, evc>>
+clientVars == <<pc, key, hh, shape, cancelled, mstream, mterm>>
+histVars   == <<silent, dup>>
+
+vars == <<poolVars, loadVars, handleVars, clientVars, histVars>>
+
+\* Requests counted in Kronk.activeStreams of h: between acquireAdmission's
+\* Add(1) and releaseAdmission's Add(-1).
+Counted(h) == {c \in Clients : hh[c] = h /\ pc[c] \in {"wait", "run", "stream"}}
+\* Requests that hold one of h's admission permits.
+Holders(h) == {c \in Clients : hh[c] = h /\ pc[c] \in {"run", "stream"}}
+\* Streams counted in Model.activeStreams of h.
+MStreams(h) == {c \in Clients : mstream[c] /\ hh[c] = h}
+\* The native model of h exists.
+Alive(h) == hst[h] \in {"live", "marked"}
+\* Code that uses the native context may run for c: a synchronous call, the
+\* preparation of a stream, or the batch engine running c's stream.
+NativeWork(c) == pc[c] = "run" \/ mstream[c]
+\* Shared loads that are inside beginLoad's WaitGroup (Pool.loads).
+InFlight == {k \in Keys : lpc[k] \in {"reserve", "evwait", "load"}}
+
+TypeOK ==
+    /\ cache \in [Keys -> Handles \cup {NoH}]
+    /\ reserved \subseteq Keys
+    /\ tickets \subseteq Keys
+    /\ items \in Int
+    /\ evErr \in [Keys -> BOOLEAN]
+    /\ shut \in BOOLEAN
+    /\ spc \in {"run", "loads", "items", "ok", "err"}
+    /\ lpc \in [Keys -> {"none", "begin", "reserve", "evwait", "load"}]
+    /\ victim \in [Keys -> Keys]
+    /\ tries \in [Keys -> 0..MaxAttempts]
+    /\ nextH \in 1..(MaxLoads + 1)
+    /\ hkey \in [Handles -> Keys \cup {NoKey}]
+    /\ hst \in [Handles -> {"none", "live", "marked", "freed"}]
+    /\ evc \in [Handles -> {"none", "queued", "unload", "wait", "model",
+                            "count", "release"}]
+    /\ pc \in [Clients -> {"idle", "sf", "have", "wait", "run", "stream"}]
+    /\ key \in [Clients -> Keys \cup {NoKey}]
+    /\ hh \in [Clients -> Handles \cup {NoH}]
+    /\ shape \in [Clients -> {"sync", "stream"}]
+    /\ cancelled \in [Clients -> BOOLEAN]
+    /\ mstream \in [Clients -> BOOLEAN]
+    /\ mterm \in [Clients -> BOOLEAN]
+    /\ silent \in BOOLEAN
+    /\ dup \in BOOLEAN
+
+Init ==
+    /\ cache = [k \in Keys |-> NoH]
+    /\ reserved = {}
+    /\ tickets = {}
+    /\ items = 0
+    /\ evErr = [k \in Keys |-> FALSE]
+    /\ shut = FALSE
+    /\ spc = "run"
+    /\ lpc = [k \in Keys |-> "none"]
+    /\ victim = [k \in Keys |-> k]
+    /\ tries = [k \in Keys |-> 0]
+    /\ nextH = 1
+    /\ hkey = [h \in Handles |-> NoKey]
+    /\ hst = [h \in Handles |-> "none"]
+    /\ evc = [h \in Handles |-> "none"]
+    /\ pc = [c \in Clients |-> "idle"]
+    /\ key = [c \in Clients |-> NoKey]
+    /\ hh = [c \in Clients |-> NoH]
+    /\ shape = [c \in Clients |-> "sync"]
+    /\ cancelled = [c \in Clients |-> FALSE]
+    /\ mstream = [c \in Clients |-> FALSE]
+    /\ mterm = [c \in Clients |-> FALSE]
+    /\ silent = FALSE
+    /\ dup = FALSE
+
+-----------------------------------------------------------------------------
+(* Building blocks.  None of these is an action on its own.                *)
+
+\* Client c returns to its caller.  What it held is reset, except the handle
+\* and context of a model stream that is still running: the same context is
+\* read by that stream.  A client does not start again while its previous
+\* model stream runs (AcquireStart).
+Return(c) ==
+    /\ pc' = [pc EXCEPT ![c] = "idle"]
+    /\ key' = [key EXCEPT ![c] = NoKey]
+    /\ hh' = [hh EXCEPT ![c] = IF mstream[c] THEN @ ELSE NoH]
+    /\ cancelled' = [cancelled EXCEPT ![c] = mstream[c] /\ @]
+    /\ shape' = [shape EXCEPT ![c] = "sync"]
+    /\ mterm' = [mterm EXCEPT ![c] = FALSE]
+
+\* The shared load of k returns h (NoH for an error).  The singleflight
+\* delivers the same result to every caller still waiting for it.
+LFinish(k, h) ==
+    LET W == {c \in Clients : pc[c] = "sf" /\ key[c] = k}
+    IN  /\ pc' = [c \in Clients |-> IF c \in W THEN (IF h # NoH THEN "have" ELSE "idle")
+                                    ELSE pc[c]]
+        /\ hh' = [c \in Clients |-> IF c \in W THEN h ELSE hh[c]]
+        /\ key' = [c \in Clients |-> IF c \in W /\ h = NoH THEN NoKey ELSE key[c]]
+        /\ cancelled' = [c \in Clients |-> IF c \in W /\ h = NoH THEN FALSE ELSE cancelled[c]]
+        /\ lpc' = [lpc EXCEPT ![k] = "none"]
+        /\ victim' = [victim EXCEPT ![k] = k]
+        /\ tries' = [tries EXCEPT ![k] = 0]
+
+\* cache.Invalidate(k): the entry leaves the cache and otter starts the
+\* deletion callback on a new goroutine.
+Remove(k) ==
+    /\ cache' = [cache EXCEPT ![k] = NoH]
+    /\ evc' = [evc EXCEPT ![cache[k]] = "queued"]
+
+\* cache.InvalidateAll.
+RemoveAll ==
+    /\ cache' = [k \in Keys |-> NoH]
+    /\ evc' = [h \in Handles |->
+                 IF \E k \in Keys : cache[k] = h THEN "queued" ELSE evc[h]]
+
+\* restoreAfterFailedEviction: cache.Set and setEvictionError.  The item
+\* count and the reservation stay.
+Restore(h) ==
+    /\ cache' = [cache EXCEPT ![hkey[h]] = h]
+    /\ evErr' = [evErr EXCEPT ![hkey[h]] = TRUE]
+    /\ evc' = [evc EXCEPT ![h] = "none"]
+
+-----------------------------------------------------------------------------
+(* A client: Acquire, then one request on the handle it got.               *)
+
+\* Pool.Acquire: refuse after shutdown, else look the key up.  A miss joins
+\* the shared load of the key, starting it if none runs (loadGroup.DoChan).
+AcquireStart(c, k) ==
+    /\ pc[c] = "idle"
+    /\ ~mstream[c]
+    /\ ~shut
+    /\ key' = [key EXCEPT ![c] = k]
+    /\ IF cache[k] # NoH
+       THEN /\ pc' = [pc EXCEPT ![c] = "have"]
+            /\ hh' = [hh EXCEPT ![c] = cache[k]]
+            /\ UNCHANGED lpc
+       ELSE /\ pc' = [pc EXCEPT ![c] = "sf"]
+            /\ lpc' = [lpc EXCEPT ![k] = IF @ = "none" THEN "begin" ELSE @]
+            /\ UNCHANGED hh
+    /\ UNCHANGED <<poolVars, victim, tries, nextH, handleVars, shape, cancelled,
+                   mstream, mterm, histVars>>
+
+\* Pool.Acquire: the select sees ctx.Done().  The shared load goes on.
+AcquireGiveUp(c) ==
+    /\ pc[c] = "sf"
+    /\ cancelled[c]
+    /\ Return(c)
+    /\ UNCHANGED <<poolVars, loadVars, handleVars, mstream, histVars>>
+
+\* acquireAdmission, the krn.shutdown mutex section, for a sync call or a
+\* stream.  Kronk.Unload holds the same mutex while it waits for requests.
+Enter(c, s) ==
+    LET h == hh[c]
+    IN  /\ pc[c] = "have"
+        /\ evc[h] # "wait"
+        /\ IF hst[h] # "live"
+           THEN Return(c)                 \* "kronk has been unloaded"
+           ELSE /\ pc' = [pc EXCEPT ![c] = "wait"]
+                /\ shape' = [shape EXCEPT ![c] = s]
+                /\ UNCHANGED <<key, hh, cancelled, mterm>>
+        /\ UNCHANGED <<poolVars, loadVars, handleVars, mstream, histVars>>
+
+\* acquireAdmission, the select: krn.admissionCh <- struct{}{}.
+Admit(c) ==
+    /\ pc[c] = "wait"
+    /\ Cardinality(Holders(hh[c])) < Capacity
+    /\ pc' = [pc EXCEPT ![c] = "run"]
+    /\ UNCHANGED <<poolVars, loadVars, handleVars, key, hh, shape, cancelled,
+                   mstream, mterm, histVars>>
+
+\* acquireAdmission, the select: the caller's context ends, or the admission
+\* timeout fires; activeStreams.Add(-1).
+WaitCancel(c) ==
+    /\ pc[c] = "wait"
+    /\ cancelled[c]
+    /\ Return(c)
+    /\ UNCHANGED <<poolVars, loadVars, handleVars, mstream, histVars>>
+
+WaitTimeout(c) ==
+    /\ Timeouts
+    /\ pc[c] = "wait"
+    /\ Return(c)
+    /\ UNCHANGED <<poolVars, loadVars, handleVars, mstream, histVars>>
+
+\* nonStreaming: f(mdl) returns (Model.Chat collects until the model closes
+\* its stream, also when the context ends), then the deferred
+\* releaseAdmission.
+SyncDone(c) ==
+    /\ pc[c] = "run"
+    /\ shape[c] = "sync"
+    /\ Return(c)
+    /\ UNCHANGED <<poolVars, loadVars, handleVars, mstream, histVars>>
+
+\* streaming: f(mdl) is Model.chatStreaming, which counts the stream in
+\* Model.activeStreams and hands it to the batch engine; the forwarding
+\* goroutine starts.
+StreamStart(c) ==
+    /\ pc[c] = "run"
+    /\ shape[c] = "stream"
+    /\ pc' = [pc EXCEPT ![c] = "stream"]
+    /\ mstream' = [mstream EXCEPT ![c] = TRUE]
+    /\ UNCHANGED <<poolVars, loadVars, handleVars, key, hh, shape, cancelled,
+                   mterm, histVars>>
+
+\* The batch engine ends c's stream: finishSlot or failJob lowers
+\* Model.activeStreams and closes the stream.  It happens when generation
+\* ends, when the loop sees the context done, or in drainSlots.  A stream
+\* that is not cancelled gets a terminal response, except possibly when the
+\* engine is stopping (BatchEngineKnown.cfg, TerminalBeforeCloseOnStop).
+ModelFinish(c) ==
+    /\ mstream[c]
+    /\ mstream' = [mstream EXCEPT ![c] = FALSE]
+    /\ IF pc[c] = "stream"
+       THEN /\ \E t \in BOOLEAN :
+                 /\ t = FALSE => (~cancelled[c] /\ hst[hh[c]] # "live")
+                 /\ mterm' = [mterm EXCEPT ![c] = t \/ cancelled[c]]
+            /\ UNCHANGED <<hh, cancelled>>
+       ELSE \* The forwarding goroutine is gone; c is idle.
+            /\ hh' = [hh EXCEPT ![c] = NoH]
+            /\ cancelled' = [cancelled EXCEPT ![c] = FALSE]
+            /\ UNCHANGED mterm
+    /\ UNCHANGED <<poolVars, loadVars, handleVars, pc, key, shape, histVars>>
+
+\* The forwarding goroutine: range over the model's stream ends; the
+\* deferred releaseAdmission, then close(ch).  The caller has seen a
+\* terminal response if the model sent one.
+ForwardDone(c) ==
+    /\ pc[c] = "stream"
+    /\ ~mstream[c]
+    /\ silent' = (silent \/ (~mterm[c] /\ ~cancelled[c]))
+    /\ Return(c)
+    /\ UNCHANGED <<poolVars, loadVars, handleVars, mstream, dup>>
+
+\* The forwarding goroutine: sendMessage returns ctx.Err(); sendError, the
+\* deferred releaseAdmission, close(ch).  The model's stream may still run.
+ForwardCancel(c) ==
+    /\ pc[c] = "stream"
+    /\ cancelled[c]
+    /\ Return(c)
+    /\ UNCHANGED <<poolVars, loadVars, handleVars, mstream, histVars>>
+
+\* The environment: c's context is cancelled or passes its deadline.  Only
+\* the Acquire wait, the admission wait and the forwarding goroutine (with
+\* the model's stream) look at the context, so a cancellation while c holds
+\* a handle before admission ("have") or runs a call ("run") is taken to
+\* happen when c reaches the next of those: Enter ignores the context, and
+\* a sync call runs until the model closes its stream either way.
+Cancel(c) ==
+    /\ ~cancelled[c]
+    /\ \/ CanCancel /\ pc[c] \in {"wait", "stream"}
+       \/ AcquireCanCancel /\ pc[c] = "sf"
+    /\ cancelled' = [cancelled EXCEPT ![c] = TRUE]
+    /\ UNCHANGED <<poolVars, loadVars, handleVars, pc, key, hh, shape, mstream,
+                   mterm, histVars>>
+
+-----------------------------------------------------------------------------
+(* The shared load of key k (the function given to loadGroup.DoChan).      *)
+
+\* beginLoad and the second cache lookup.
+LoadBegin(k) ==
+    /\ lpc[k] = "begin"
+    /\ IF shut THEN LFinish(k, NoH)
+       ELSE IF cache[k] # NoH THEN LFinish(k, cache[k])
+       ELSE /\ lpc' = [lpc EXCEPT ![k] = "reserve"]
+            /\ UNCHANGED <<pc, hh, key, cancelled, victim, tries>>
+    /\ UNCHANGED <<poolVars, nextH, handleVars, shape, mstream, mterm, histVars>>
+
+\* evictOneIdle up to and including cache.Invalidate(victim): an idle entry
+\* is one whose Kronk.ActiveStreams is zero.
+EvictIdle(k) ==
+    LET idle == {v \in Keys \ {k} : cache[v] # NoH /\ Counted(cache[v]) = {}}
+    IN  IF idle = {}
+        THEN LFinish(k, NoH) /\ UNCHANGED <<cache, evErr, evc>>   \* ErrServerBusy
+        ELSE \E v \in idle :
+               /\ evErr' = [evErr EXCEPT ![v] = FALSE]
+               /\ Remove(v)
+               /\ victim' = [victim EXCEPT ![k] = v]
+               /\ lpc' = [lpc EXCEPT ![k] = "evwait"]
+               /\ UNCHANGED <<pc, hh, key, cancelled, tries>>
+
+\* One pass of the loop in reserveWithEviction.
+LoadReserve(k) ==
+    /\ lpc[k] = "reserve"
+    /\ IF items >= MaxItems
+       THEN EvictIdle(k) /\ UNCHANGED <<reserved, dup>>
+       ELSE IF k \in reserved
+       THEN /\ LFinish(k, NoH)
+            /\ dup' = TRUE
+            /\ UNCHANGED <<cache, evErr, evc, reserved>>
+       ELSE IF Cardinality(reserved) < Budget
+       THEN /\ reserved' = reserved \cup {k}
+            /\ lpc' = [lpc EXCEPT ![k] = "load"]
+            /\ UNCHANGED <<cache, evErr, evc, pc, hh, key, cancelled, victim,
+                           tries, dup>>
+       ELSE EvictIdle(k) /\ UNCHANGED <<reserved, dup>>
+    /\ UNCHANGED <<tickets, items, shut, spc, nextH, hkey, hst, shape, mstream,
+                   mterm, silent>>
+
+\* The polling loop at the end of evictOneIdle, and the attempt count of
+\* reserveWithEviction.  It looks at the load context only after the two
+\* checks.
+LoadEvictWait(k) ==
+    LET v == victim[k]
+    IN  /\ lpc[k] = "evwait"
+        /\ IF evErr[v] THEN LFinish(k, NoH)
+           ELSE IF v \notin tickets /\ items < MaxItems + 1
+           THEN IF tries[k] + 1 >= MaxAttempts
+                THEN LFinish(k, NoH)                \* "gave up"
+                ELSE /\ tries' = [tries EXCEPT ![k] = @ + 1]
+                     /\ victim' = [victim EXCEPT ![k] = k]
+                     /\ lpc' = [lpc EXCEPT ![k] = "reserve"]
+                     /\ UNCHANGED <<pc, hh, key, cancelled>>
+           ELSE shut /\ LFinish(k, NoH)              \* loadsCtx is cancelled
+        /\ UNCHANGED <<poolVars, nextH, handleVars, shape, mstream, mterm, histVars>>
+
+\* evictOneIdle: its 60 second wait runs out.
+LoadEvictTimeout(k) ==
+    /\ Timeouts
+    /\ lpc[k] = "evwait"
+    /\ LFinish(k, NoH)
+    /\ UNCHANGED <<poolVars, nextH, handleVars, shape, mstream, mterm, histVars>>
+
+\* loader.Load, Validate and storeLoaded (see the header).
+\*   - Load fails: release the reservation.
+\*   - Validate fails: h.Unload, which is Kronk.Unload on a handle nobody
+\*     else has seen; with UnloadDeadline its Model.Unload can fail, which
+\*     leaves the native model alive and the handle marked.  The reservation
+\*     is released whatever Unload returned.
+\*   - storeLoaded: ticket, cache entry, itemsInPool.  During shutdown the
+\*     entry is invalidated at once and the caller gets ErrPoolClosed.
+LoadRun(k) ==
+    LET h == nextH
+    IN  /\ lpc[k] = "load"
+        /\ \/ /\ h > MaxLoads
+              /\ reserved' = reserved \ {k}
+              /\ LFinish(k, NoH)
+              /\ UNCHANGED <<cache, tickets, items, nextH, hkey, hst, evc>>
+           \/ /\ h <= MaxLoads
+              /\ ValidateCanFail
+              /\ nextH' = h + 1
+              /\ hkey' = [hkey EXCEPT ![h] = k]
+              /\ \E freed \in IF UnloadDeadline THEN BOOLEAN ELSE {TRUE} :
+                    hst' = [hst EXCEPT ![h] = IF freed THEN "freed" ELSE "marked"]
+              /\ reserved' = reserved \ {k}
+              /\ LFinish(k, NoH)
+              /\ UNCHANGED <<cache, tickets, items, evc>>
+           \/ /\ h <= MaxLoads
+              /\ nextH' = h + 1
+              /\ hkey' = [hkey EXCEPT ![h] = k]
+              /\ hst' = [hst EXCEPT ![h] = "live"]
+              /\ tickets' = tickets \cup {k}
+              /\ items' = items + 1
+              /\ IF shut
+                 THEN /\ evc' = [evc EXCEPT ![h] = "queued"]
+                      /\ LFinish(k, NoH)
+                      /\ UNCHANGED cache
+                 ELSE /\ cache' = [cache EXCEPT ![k] = h]
+                      /\ LFinish(k, h)
+                      /\ UNCHANGED evc
+              /\ UNCHANGED reserved
+        /\ UNCHANGED <<evErr, shut, spc, shape, mstream, mterm, histVars>>
+
+-----------------------------------------------------------------------------
+(* The eviction callback for handle h (Pool.eviction), with Kronk.Unload.  *)
+
+\* eviction: read ActiveStreams; an active handle is restored with
+\* ErrModelInUse.
+EvictCheck(h) ==
+    /\ evc[h] = "queued"
+    /\ IF Counted(h) # {}
+       THEN Restore(h)
+       ELSE evc' = [evc EXCEPT ![h] = "unload"] /\ UNCHANGED <<cache, evErr>>
+    /\ UNCHANGED <<reserved, tickets, items, shut, spc, loadVars, hkey, hst,
+                   clientVars, histVars>>
+
+\* Kronk.Unload: krn.shutdown.Lock and the shutdownFlag check.  A marked
+\* handle returns "already unloaded" and the callback restores it.
+UnloadLock(h) ==
+    /\ evc[h] = "unload"
+    /\ IF hst[h] # "live"
+       THEN Restore(h)
+       ELSE evc' = [evc EXCEPT ![h] = "wait"] /\ UNCHANGED <<cache, evErr>>
+    /\ UNCHANGED <<reserved, tickets, items, shut, spc, loadVars, hkey, hst,
+                   clientVars, histVars>>
+
+\* Kronk.Unload: activeStreams is zero; set shutdownFlag and unlock.
+\* Model.Unload begins and stops the batch engine.
+UnloadMark(h) ==
+    /\ evc[h] = "wait"
+    /\ Counted(h) = {}
+    /\ hst' = [hst EXCEPT ![h] = "marked"]
+    /\ evc' = [evc EXCEPT ![h] = "model"]
+    /\ UNCHANGED <<poolVars, loadVars, hkey, clientVars, histVars>>
+
+\* Kronk.Unload: the context ends while requests are counted ("too many
+\* active-streams"); the callback restores the handle, which is still live.
+UnloadBusy(h) ==
+    /\ UnloadDeadline
+    /\ evc[h] = "wait"
+    /\ Counted(h) # {}
+    /\ Restore(h)
+    /\ UNCHANGED <<reserved, tickets, items, shut, spc, loadVars, hkey, hst,
+                   clientVars, histVars>>
+
+\* Model.Unload: batchEngine.stop sees the loop exit (drainSlots ended every
+\* stream of the engine), Model.activeStreams is zero, the native context is
+\* freed.  Then the callback clears the eviction error.
+UnloadFree(h) ==
+    /\ evc[h] = "model"
+    /\ MStreams(h) = {}
+    /\ hst' = [hst EXCEPT ![h] = "freed"]
+    /\ evc' = [evc EXCEPT ![h] = "count"]
+    /\ evErr' = [evErr EXCEPT ![hkey[h]] = FALSE]
+    /\ UNCHANGED <<cache, reserved, tickets, items, shut, spc, loadVars, hkey,
+                   clientVars, histVars>>
+
+\* Model.Unload: the context ends in batchEngine.stop or in the wait for
+\* Model.activeStreams.  Model.unloaded goes back to false but shutdownFlag
+\* stays set; Kronk.Unload returns the error and the callback restores the
+\* handle (issue #1302).
+UnloadFail(h) ==
+    /\ UnloadDeadline
+    /\ evc[h] = "model"
+    /\ Restore(h)
+    /\ UNCHANGED <<reserved, tickets, items, shut, spc, loadVars, hkey, hst,
+                   clientVars, histVars>>
+
+\* eviction: itemsInPool.Add(-1).
+EvictCount(h) ==
+    /\ evc[h] = "count"
+    /\ items' = items - 1
+    /\ evc' = [evc EXCEPT ![h] = "release"]
+    /\ UNCHANGED <<cache, reserved, tickets, evErr, shut, spc, loadVars, hkey,
+                   hst, clientVars, histVars>>
+
+\* eviction: takeTicket and resman.Release.
+EvictRelease(h) ==
+    LET k == hkey[h]
+    IN  /\ evc[h] = "release"
+        /\ IF k \in tickets
+           THEN tickets' = tickets \ {k} /\ reserved' = reserved \ {k}
+           ELSE UNCHANGED <<tickets, reserved>>
+        /\ evc' = [evc EXCEPT ![h] = "none"]
+        /\ UNCHANGED <<cache, items, evErr, shut, spc, loadVars, hkey, hst,
+                       clientVars, histVars>>
+
+-----------------------------------------------------------------------------
+(* The environment and Shutdown.                                           *)
+
+\* Pool.Invalidate, and idle expiry (TTL), which removes an entry the same
+\* way (without clearing the eviction error).
+Invalidate(k) ==
+    /\ cache[k] # NoH
+    /\ \E clear \in BOOLEAN :
+          evErr' = [evErr EXCEPT ![k] = IF clear THEN FALSE ELSE @]
+    /\ Remove(k)
+    /\ UNCHANGED <<reserved, tickets, items, shut, spc, loadVars, hkey, hst,
+                   clientVars, histVars>>
+
+\* Shutdown: set the flag and cancel loads under lifecycleMu,
+\* clearEvictionErrors, InvalidateAll.
+ShutdownBegin ==
+    /\ spc = "run"
+    /\ shut' = TRUE
+    /\ evErr' = [k \in Keys |-> FALSE]
+    /\ RemoveAll
+    /\ spc' = "loads"
+    /\ UNCHANGED <<reserved, tickets, items, loadVars, hkey, hst, clientVars,
+                   histVars>>
+
+\* Shutdown: loads.Wait returned; InvalidateAll again.
+ShutdownLoadsDone ==
+    /\ spc = "loads"
+    /\ InFlight = {}
+    /\ RemoveAll
+    /\ spc' = "items"
+    /\ UNCHANGED <<reserved, tickets, items, evErr, shut, loadVars, hkey, hst,
+                   clientVars, histVars>>
+
+\* Shutdown: the loop over itemsInPool returns nil, or the first eviction
+\* error.
+ShutdownDrain ==
+    /\ spc = "items"
+    /\ \/ items <= 0 /\ spc' = "ok"
+       \/ items > 0 /\ (\E k \in Keys : evErr[k]) /\ spc' = "err"
+    /\ UNCHANGED <<cache, reserved, tickets, items, evErr, shut, loadVars,
+                   handleVars, clientVars, histVars>>
+
+-----------------------------------------------------------------------------
+ClientStep(c) ==
+    \/ \E s \in {"sync", "stream"} : Enter(c, s)
+    \/ Admit(c) \/ WaitCancel(c) \/ WaitTimeout(c) \/ SyncDone(c)
+    \/ StreamStart(c) \/ ForwardDone(c) \/ ForwardCancel(c) \/ AcquireGiveUp(c)
+
+LoadStep(k) ==
+    LoadBegin(k) \/ LoadReserve(k) \/ LoadEvictWait(k) \/ LoadEvictTimeout(k)
+    \/ LoadRun(k)
+
+CallbackStep(h) ==
+    \/ EvictCheck(h) \/ UnloadLock(h) \/ UnloadMark(h) \/ UnloadBusy(h)
+    \/ UnloadFree(h) \/ UnloadFail(h) \/ EvictCount(h) \/ EvictRelease(h)
+
+ShutdownStep == ShutdownLoadsDone \/ ShutdownDrain
+
+Next ==
+    \/ \E c \in Clients :
+          \/ \E k \in Keys : AcquireStart(c, k)
+          \/ ClientStep(c) \/ ModelFinish(c) \/ Cancel(c)
+    \/ \E k \in Keys : LoadStep(k) \/ Invalidate(k)
+    \/ \E h \in Handles : CallbackStep(h)
+    \/ ShutdownBegin
+    \/ ShutdownStep
+
+\* Code that has started keeps running, generation ends, and armed timers
+\* fire.  New requests, cancellation, invalidation and the start of
+\* Shutdown are up to the environment and may never happen.
+Fairness ==
+    /\ \A c \in Clients : WF_vars(ClientStep(c))
+    \* sync.Mutex does not starve a waiter: a request waiting for
+    \* krn.shutdown gets it between two Unload calls.
+    /\ \A c \in Clients : SF_vars(\E s \in {"sync", "stream"} : Enter(c, s))
+    \* A sender blocked on krn.admissionCh is queued; Go hands a freed slot to
+    \* the queued senders in order, so a later caller does not overtake it
+    \* for ever.
+    /\ \A c \in Clients : SF_vars(Admit(c))
+    /\ \A c \in Clients : WF_vars(ModelFinish(c))
+    /\ \A k \in Keys : WF_vars(LoadStep(k))
+    /\ \A k \in Keys : SF_vars(LoadEvictWait(k))
+    /\ \A h \in Handles : WF_vars(CallbackStep(h))
+    \* Strong for the same reason as the eviction wait: without it, repeated
+    \* Pool.Invalidate calls can clear a restored entry's eviction error just
+    \* before every poll of Shutdown's loop (the 45 second timeout, left out,
+    \* would end that).
+    /\ SF_vars(ShutdownStep)
+
+Spec == Init /\ [][Next]_vars /\ Fairness
+
+-----------------------------------------------------------------------------
+(* Safety.  Each of these must hold in every reachable state.              *)
+
+\* 20.5.3: "eviction cannot destroy a context that is still in use."  No
+\* native work runs on a handle whose native model was freed.
+NoUseAfterFree == \A c \in Clients : NativeWork(c) => hst[hh[c]] # "freed"
+
+\* No native work runs on a handle that is marked unloaded.  This does not
+\* hold; LifecycleKnown.cfg lists it.
+NativeWorkOnLiveHandle == \A c \in Clients : NativeWork(c) => hst[hh[c]] = "live"
+
+\* 20.5.3: "Coordinate unload with admission."  A request that is counted,
+\* waiting for a permit or admitted is on a handle that is not marked.
+AdmittedOnLiveHandle ==
+    \A c \in Clients : pc[c] \in {"wait", "run", "stream"} => hst[hh[c]] = "live"
+
+\* 20.5.3: "The producer owns completion of its output."  A stream the
+\* caller did not cancel ends with a terminal response before it closes.
+StreamEndsWithTerminal == ~silent
+
+\* A handle the cache returns can serve a request: its native model exists
+\* and it is not marked unloaded.  The cross-layer form of NoZombieInCache.
+CacheHoldsUsable == \A k \in Keys : cache[k] # NoH => hst[cache[k]] = "live"
+
+\* Weaker: the cache never returns a handle whose native model is gone.
+CacheHoldsAlive == \A k \in Keys : cache[k] # NoH => Alive(cache[k])
+
+\* 20.5.2: "Do not report available memory while the backend still owns
+\* it."  Every native model is covered by a reservation for its key.
+ReservationCoversNative == \A h \in Handles : Alive(h) => hkey[h] \in reserved
+
+\* The native models alive at once fit the budget, one per key.
+NativeWithinBudget ==
+    /\ Cardinality({h \in Handles : Alive(h)}) <= Budget
+    /\ \A k \in Keys : Cardinality({h \in Handles : Alive(h) /\ hkey[h] = k}) <= 1
+
+\* A pool ticket always stands for a reservation.
+TicketsReserved == tickets \subseteq reserved
+
+\* A failed eviction never puts its handle back over another entry, so no
+\* CauseReplacement callback is needed in the model.
+RestoreFindsSlotFree ==
+    \A h \in Handles : evc[h] \notin {"none", "count", "release"} => cache[hkey[h]] = NoH
+
+\* Shutdown returning nil means every native model is freed.
+ShutdownFreesAll == spc = "ok" => \A h \in Handles : ~Alive(h)
+
+\* Shutdown returning nil means every reservation is released.
+\* PoolEngineKnown.cfg: the callback lowers itemsInPool before it releases
+\* the ticket.
+ShutdownReleasesAll == spc = "ok" => reserved = {}
+
+\* Acquire never fails with an internal bookkeeping error (issue #1300).
+NoDuplicateKeyError == ~dup
+
+-----------------------------------------------------------------------------
+(* Liveness.  Checked under Fairness.                                      *)
+
+\* An eviction callback finishes.
+EvictionEnds == \A h \in Handles : evc[h] # "none" ~> evc[h] = "none"
+
+\* An Acquire returns.
+AcquireReturns == \A c \in Clients : pc[c] = "sf" ~> pc[c] # "sf"
+
+\* A request on a handle returns to its caller, and its permit and count
+\* are released (they are derived from pc).
+RequestReturns ==
+    \A c \in Clients : pc[c] \in {"have", "wait", "run", "stream"} ~> pc[c] = "idle"
+
+\* Every stream the model runs ends.
+ModelStreamEnds == \A c \in Clients : mstream[c] ~> ~mstream[c]
+
+\* Shutdown finishes without needing its 45 second timeout.
+ShutdownEnds == spc = "loads" ~> spc \in {"ok", "err"}
+
+\* After Shutdown returns nil, every reservation is eventually released.
+ReservationsReleased == spc = "ok" ~> reserved = {}
+
+\* A handle marked unloaded is eventually freed.  Issue #1302: it is not.
+MarkedGetsFreed == \A h \in Handles : hst[h] = "marked" ~> hst[h] = "freed"
+=============================================================================

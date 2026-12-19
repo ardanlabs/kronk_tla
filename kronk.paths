@@ -1,0 +1,70 @@
+# The Kronk Go code each spec models: one "spec path" pair per line. A path is
+# a file or a directory, relative to the Kronk repository. Test files are
+# ignored. drift.sh reports a spec when one of its paths changed in Kronk
+# since the commit in kronk.reviewed.
+pool sdk/pool/engine
+
+admission sdk/kronk/admission.go
+admission sdk/kronk/concurrency.go
+admission sdk/kronk/kronk.go
+admission sdk/kronk/model/model.go
+admission sdk/kronk/model/chat.go
+
+lifecycle sdk/pool/engine
+lifecycle sdk/kronk/pool
+lifecycle sdk/kronk/admission.go
+lifecycle sdk/kronk/concurrency.go
+lifecycle sdk/kronk/kronk.go
+lifecycle sdk/kronk/model/model.go
+lifecycle sdk/kronk/model/chat.go
+lifecycle sdk/kronk/model/batchgen_engine.go
+lifecycle sdk/kronk/model/batchgen_shutdown.go
+lifecycle sdk/kronk/model/batchgen_finish.go
+
+batch sdk/kronk/model/chat.go
+batch sdk/kronk/model/batchgen_engine.go
+batch sdk/kronk/model/batchgen_schedule.go
+batch sdk/kronk/model/batchgen_finish.go
+batch sdk/kronk/model/batchgen_delivery.go
+batch sdk/kronk/model/batchgen_shutdown.go
+batch sdk/kronk/model/batchgen_tokens.go
+batch sdk/kronk/model/batchgen_slot.go
+batch sdk/kronk/model/batchgen_slot_start.go
+batch sdk/kronk/model/batchgen_prefill_text.go
+
+batchseq sdk/kronk/model/batchseq_engine.go
+batchseq sdk/kronk/model/batchseq_plan.go
+batchseq sdk/kronk/model/decision_scheduler.go
+batchseq sdk/kronk/model/pool.go
+batchseq sdk/kronk/model/embed.go
+batchseq sdk/kronk/model/rerank.go
+batchseq sdk/kronk/model/model.go
+
+speech sdk/kronk/speech.go
+speech sdk/kronk/model/speech.go
+speech sdk/kronk/model/speech_engine.go
+speech sdk/kronk/model/model.go
+
+media sdk/kronk/model/batchgen_media_prepare.go
+media sdk/kronk/model/batchgen_imc_prepare.go
+media sdk/kronk/model/batchgen_schedule.go
+media sdk/kronk/model/batchgen_finish.go
+media sdk/kronk/model/batchgen_shutdown.go
+
+imc sdk/kronk/model/caching_imc.go
+imc sdk/kronk/model/caching_imc_rollback.go
+imc sdk/kronk/model/caching_imc_storage.go
+imc sdk/kronk/model/caching_imc_tokens.go
+imc sdk/kronk/model/caching_imc_media_tokens.go
+imc sdk/kronk/model/imc_checkpoint.go
+imc sdk/kronk/model/speculation_checkpoint.go
+imc sdk/kronk/model/batchgen_slot_start.go
+
+imcsystem sdk/kronk/model/caching_imc_system.go
+imcsystem sdk/kronk/model/caching_imc_tokens.go
+imcsystem sdk/kronk/model/speculation_checkpoint.go
+imcsystem sdk/kronk/model/batchgen_slot_start.go
+
+bucky sdk/bucky
+
+malina sdk/malina

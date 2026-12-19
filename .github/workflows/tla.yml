@@ -1,0 +1,58 @@
+name: TLA+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+# Model-checks every spec with TLC. A spec is a hand-written model of Kronk's
+# Go code, so this proves the design in the spec, not the code.
+#
+# The job needs only Java, which ubuntu-latest ships, and it downloads one
+# checksum-pinned jar. It reads no secrets, so fork PRs can run it as-is.
+#
+# One job per spec directory, so the runs are parallel and a failure names the
+# spec. Add a new directory to the matrix and to RUNS in check.sh.
+jobs:
+  check:
+    name: Model check (${{ matrix.spec }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        spec:
+          - pool
+          - admission
+          - lifecycle
+          - batch
+          - batchseq
+          - speech
+          - media
+          - imc
+          - imcsystem
+          - bucky
+          - malina
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - name: Model check
+        run: bash check.sh "${{ matrix.spec }}"
+
+      # The *Known.cfg files list rules the Go code breaks today. This step
+      # fails when one stops failing (move the rule to the main config) or no
+      # longer parses. The imc and media specs have no such file.
+      - name: Known rules still fail
+        if: matrix.spec != 'imc' && matrix.spec != 'media'
+        run: bash check.sh --known "${{ matrix.spec }}"
