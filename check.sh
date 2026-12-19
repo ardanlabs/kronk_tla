@@ -16,12 +16,12 @@
 # release, and verified against a pinned checksum. Set TLA_TOOLS_DIR to choose
 # where it is kept.
 #
-# Pin a numbered release. The v1.8.0 tag is a rolling pre-release whose jar is
-# replaced on every upstream build, so its checksum does not stay valid.
+# Pin a numbered release, not the "rolling" tag: its jar is replaced on every
+# upstream build, so its checksum does not stay valid.
 set -euo pipefail
 
-TLA_VERSION="v1.7.4"
-TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+TLA_VERSION="v1.8.0"
+TLA_SHA256="b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
 TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
 
 # One line per run: directory, module given to TLC, config file.
@@ -105,7 +105,9 @@ if [[ ! -f "${jar}" ]] || [[ "$(sha256 "${jar}")" != "${TLA_SHA256}" ]]; then
   mv "${jar}.tmp" "${jar}"
 fi
 
-# TLC writes its state files here, never into the repository.
+# TLC writes its state files here, never into the repository. For the same
+# reason -noGenerateSpecTE stops it writing a trace spec next to a module
+# when a rule fails; the trace is still printed.
 work="$(mktemp -d)"
 trap 'rm -r "${work}"' EXIT
 
@@ -124,6 +126,7 @@ for run in "${RUNS[@]}"; do
     java -cp "${jar}" tla2sany.SANY "${module}.tla" &&
     java -XX:+UseParallelGC -cp "${jar}" tlc2.TLC \
       -workers auto \
+      -noGenerateSpecTE \
       -metadir "${work}/${cfg}" \
       -config "${cfg}" \
       "${module}") || code=$?
