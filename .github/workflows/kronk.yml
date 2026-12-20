@@ -26,11 +26,17 @@ permissions:
 # the commit in kronk.reviewed, and names the specs to review. The specs are
 # hand-written from that code, so this is the only signal that one may have
 # gone stale.
+#
+# A failure opens an issue here, labelled kronk-drift, or updates the one
+# already open; the next passing run closes it. See report.sh.
 jobs:
   drift:
     name: Specs against Kronk main
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,4 +55,33 @@ jobs:
       # shell: bash turns on pipefail, so a drift report fails the step.
       - name: Compare
         shell: bash
-        run: bash drift.sh kronk | tee -a "$GITHUB_STEP_SUMMARY"
+        run: bash drift.sh kronk | tee drift.out | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Open or update the issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          base="$(tr -d '[:space:]' <kronk.reviewed)"
+          head="$(git -C kronk rev-parse HEAD)"
+          {
+            echo "Kronk's \`main\` changed Go code that the specs below model, so they may no longer match it."
+            echo
+            echo '```'
+            cat drift.out
+            echo '```'
+            echo
+            echo "Changes: https://github.com/ardanlabs/kronk/compare/${base}...${head}"
+            echo
+            echo "To clear this, review each named spec against the new code, update it where the code changed what it models, and write the new commit to \`kronk.reviewed\`. This issue closes itself when the check passes."
+          } >issue.md
+          bash report.sh open kronk-drift "Kronk changed code that the specs model" issue.md
+
+      - name: Close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash report.sh close kronk-drift
