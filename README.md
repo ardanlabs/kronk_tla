@@ -162,7 +162,7 @@ Reproduced against Kronk and filed:
 | Finding                                                             | Rule                            | Status                                                         |
 | ------------------------------------------------------------------- | ------------------------------- | -------------------------------------------------------------- |
 | An abandoned IMC append left a stale rollback point                 | `imc`: `RollbackPaired`         | Fixed in [#1303](https://github.com/ardanlabs/kronk/pull/1303) |
-| A request for a model that is still unloading fails                 | `pool`: `NoDuplicateKeyError`   | [#1300](https://github.com/ardanlabs/kronk/issues/1300)        |
+| A request for a model that is still unloading fails                 | `pool`: `NoDuplicateKeyError`   | Fixed in [#1306](https://github.com/ardanlabs/kronk/pull/1306) |
 | Concurrent first requests load more models than the pool's limit    | `pool`: `CapRespected`          | [#1301](https://github.com/ardanlabs/kronk/issues/1301)        |
 | A failed `Unload` leaves the model in memory with no way to free it | `admission`: `MarkedMeansFreed` | [#1302](https://github.com/ardanlabs/kronk/issues/1302)        |
 
