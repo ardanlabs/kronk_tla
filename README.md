@@ -38,6 +38,23 @@ write the new commit to `kronk.reviewed`.
 ./drift.sh ../kronk origin/main
 ```
 
+### When a check fails
+
+A failing run opens an issue in this repository, so it is not missed:
+
+| Check         | Runs on                                  | Issue label   |
+| ------------- | ---------------------------------------- | ------------- |
+| `Kronk drift` | every push to Kronk's `main`             | `kronk-drift` |
+| `TLA+`        | every push to `main` here (not on a PR)  | `tla-failure` |
+
+There is one open issue per label. A later failing run rewrites its body and
+comments when the report changed; the next passing run closes it.
+`report.sh` does this.
+
+Nothing is opened in Kronk automatically. A drift failure says a model needs
+a review, not that Kronk has a defect. A rule that fails after that review is
+reproduced against Kronk first and then filed there by hand.
+
 ### The trigger in the Kronk repository
 
 GitHub cannot start a workflow here from a push to another repository, so

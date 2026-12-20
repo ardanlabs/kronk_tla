@@ -23,6 +23,9 @@ permissions:
 #
 # One job per spec directory, so the runs are parallel and a failure names the
 # spec. Add a new directory to the matrix and to RUNS in check.sh.
+#
+# A failure on main opens an issue here, labelled tla-failure, or updates the
+# one already open; the next passing run on main closes it. See report.sh.
 jobs:
   check:
     name: Model check (${{ matrix.spec }})
@@ -56,3 +59,38 @@ jobs:
       - name: Known rules still fail
         if: matrix.spec != 'imc' && matrix.spec != 'media'
         run: bash check.sh --known "${{ matrix.spec }}"
+
+  report:
+    name: Report to an issue
+    needs: check
+    if: always() && github.event_name == 'push' && needs.check.result != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Open or update the issue
+        if: needs.check.result == 'failure'
+        run: |
+          {
+            echo "The model check fails on \`main\`. These jobs did not pass:"
+            echo
+            gh run view "${{ github.run_id }}" --json jobs \
+              --jq '.jobs[] | select(.name | startswith("Model check")) | select(.conclusion != "success") | "- \(.name): \(.conclusion)"'
+            echo
+            echo "Open the job's log for the trace. A failing rule means the spec or the Go code is wrong; a Known config that stopped failing means its rule now holds and belongs in the main config. See \"Reading a failure\" in the README. This issue closes itself when the check passes on \`main\`."
+          } >issue.md
+          bash report.sh open tla-failure "The model check fails on main" issue.md
+
+      - name: Close the issue
+        if: needs.check.result == 'success'
+        run: bash report.sh close tla-failure
