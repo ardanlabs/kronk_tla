@@ -49,7 +49,9 @@
 (* (a second buffer between job.ch and the caller); a generation slot      *)
 (* that stageGeneration leaves out of a full batch (deferred-nbatch); a    *)
 (* second caller of stop, which only waits for loopDone; how many          *)
-(* tokens a prompt has (prefill is one decode); the max_reasoning_tokens   *)
+(* tokens a prompt has (prefill is one decode), the prefill cursor and     *)
+(* exact token budget (any order of slots, with a choice of when the       *)
+(* budget runs out after staging rows); the max_reasoning_tokens           *)
 (* budget, which can only fail a slot; the reasoning recovery checkpoint,  *)
 (* host memory that only a resident sequence carries on; media             *)
 (* preparation and the isolated media decode; speculative decoding,        *)
@@ -132,7 +134,6 @@ VARIABLES
     fillQ,        \* pending jobs the current fillSlots pass has not visited
     assembling,   \* batchEngine.batchAssembling
     rows,         \* <<slot, job>> rows staged in the shared batch
-    prefPicked,   \* this batch already chose its prefill slot
     wake,         \* a token is in batchEngine.wakeCh
     \* stop.
     stopped,      \* batchEngine.stopped
@@ -148,7 +149,7 @@ queueVars == <<requestQ, pendingJobs, fillQ>>
 stopVars  == <<stopped, admClosed, shutClosed, spc>>
 
 vars == <<chanVars, acctVars, cancelled, slotVars, workVars, queueVars,
-          epc, todo, assembling, rows, prefPicked, wake, stopVars>>
+          epc, todo, assembling, rows, wake, stopVars>>
 
 Events == {"delta", "final", "err"}
 Range(q) == {q[i] : i \in DOMAIN q}
@@ -185,7 +186,6 @@ TypeOK ==
     /\ fillQ \in Seq(Jobs)
     /\ assembling \in BOOLEAN
     /\ rows \subseteq Slots \X Jobs
-    /\ prefPicked \in BOOLEAN
     /\ wake \in BOOLEAN
     /\ stopped \in BOOLEAN
     /\ admClosed \in BOOLEAN
@@ -222,7 +222,6 @@ Init ==
     /\ fillQ = <<>>
     /\ assembling = FALSE
     /\ rows = {}
-    /\ prefPicked = FALSE
     /\ wake = FALSE
     /\ stopped = FALSE
     /\ admClosed = FALSE
@@ -342,7 +341,7 @@ Start(j) ==
     /\ streams' = streams + 1
     /\ resv' = [resv EXCEPT ![j] = "held"]
     /\ UNCHANGED <<chanVars, closes, result, delta, cancelled, slotVars, workVars,
-                   queueVars, epc, todo, assembling, rows, prefPicked, wake, stopVars>>
+                   queueVars, epc, todo, assembling, rows, wake, stopVars>>
 
 \* batchEngine.submit: admissionMu.RLock and the check of stopped.  A caller
 \* that is refused releases its reservation and ends its own stream; the
@@ -354,7 +353,7 @@ SubmitEnter(j) ==
        ELSE /\ jpc' = [jpc EXCEPT ![j] = "select"]
             /\ UNCHANGED <<chanVars, closes, resv, result, streams, delta>>
     /\ UNCHANGED <<cancelled, slotVars, workVars, queueVars, epc, todo,
-                   assembling, rows, prefPicked, wake, stopVars>>
+                   assembling, rows, wake, stopVars>>
 
 \* batchEngine.submit: the select, with the read lock held.  When more than
 \* one case is ready Go picks any of them.
@@ -369,7 +368,7 @@ SubmitSelect(j) ==
           /\ FailJobs({j})
           /\ UNCHANGED <<requestQ, wake>>
     /\ UNCHANGED <<cancelled, slotVars, workVars, pendingJobs, fillQ, epc,
-                   todo, assembling, rows, prefPicked, stopVars>>
+                   todo, assembling, rows, stopVars>>
 
 \* The request context is cancelled or its deadline passes.
 Cancel(j) ==
@@ -377,14 +376,14 @@ Cancel(j) ==
     /\ ~cancelled[j]
     /\ cancelled' = [cancelled EXCEPT ![j] = TRUE]
     /\ UNCHANGED <<chanVars, acctVars, slotVars, workVars, queueVars, epc,
-                   todo, assembling, rows, prefPicked, wake, stopVars>>
+                   todo, assembling, rows, wake, stopVars>>
 
 \* The consumer receives one response from its stream.
 Read(j) ==
     /\ ch[j] # <<>>
     /\ ch' = [ch EXCEPT ![j] = Tail(@)]
     /\ UNCHANGED <<pend, term, late, acctVars, cancelled, slotVars, workVars,
-                   queueVars, epc, todo, assembling, rows, prefPicked, wake, stopVars>>
+                   queueVars, epc, todo, assembling, rows, wake, stopVars>>
 
 -----------------------------------------------------------------------------
 (* The delivery worker: the goroutine in parkDelivery. *)
@@ -409,7 +408,7 @@ Deliver(s) ==
            \/ wbuf[s] # <<>> /\ shutClosed /\ WorkerEnd(s, "shutdown")
            \/ wbuf[s] = <<>> /\ WorkerEnd(s, "none")
         /\ UNCHANGED <<acctVars, cancelled, slotVars, queueVars, epc, todo,
-                       assembling, rows, prefPicked, stopVars>>
+                       assembling, rows, stopVars>>
 
 \* context.AfterFunc(job.ctx, e.wake), armed for every pending job while the
 \* loop sleeps.
@@ -419,7 +418,7 @@ CtxWake ==
     /\ \E j \in Range(pendingJobs) : cancelled[j]
     /\ wake' = TRUE
     /\ UNCHANGED <<chanVars, acctVars, cancelled, slotVars, workVars,
-                   queueVars, epc, todo, assembling, rows, prefPicked, stopVars>>
+                   queueVars, epc, todo, assembling, rows, stopVars>>
 
 -----------------------------------------------------------------------------
 (* The engine loop. *)
@@ -438,15 +437,14 @@ Loop ==
     /\ IF shutClosed
        THEN /\ epc' = "drain"
             /\ todo' = {s \in Slots : sjob[s] # NoJob \/ resident[s] # NoJob}
-            /\ UNCHANGED <<quar, rows, prefPicked>>
+            /\ UNCHANGED <<quar, rows>>
        ELSE IF Runnable \/ requestQ # <<>>
        THEN /\ epc' = "release"
             /\ todo' = {s \in Slots : sactive[s] \/ sdeliv[s]}
             /\ quar' = [s \in Slots |-> FALSE]
             /\ rows' = {}
-            /\ prefPicked' = FALSE
        ELSE /\ epc' = "idle"
-            /\ UNCHANGED <<todo, quar, rows, prefPicked>>
+            /\ UNCHANGED <<todo, quar, rows>>
     /\ UNCHANGED <<chanVars, acctVars, cancelled, sjob, sactive, sphase,
                    sdeliv, dfin, resident, workVars, queueVars, assembling, wake, stopVars>>
 
@@ -465,7 +463,7 @@ LoopWait ==
           /\ wake' = FALSE
           /\ UNCHANGED <<requestQ, pendingJobs, jpc>>
     /\ UNCHANGED <<chanVars, closes, resv, result, streams, delta, cancelled,
-                   slotVars, workVars, fillQ, todo, assembling, rows, prefPicked, stopVars>>
+                   slotVars, workVars, fillQ, todo, assembling, rows, stopVars>>
 
 \* resumeDelivery for a slot that parked with finish = nil and whose worker
 \* delivered everything: the slot is eligible for engine work again.
@@ -495,8 +493,7 @@ ReleaseCanceled(s) ==
                 ELSE IF pend[j] # <<>> THEN ParkSlot(s, j, pend[j], "data")
                 ELSE Skip
            ELSE Skip
-        /\ UNCHANGED <<cancelled, queueVars, epc, assembling, rows,
-                       prefPicked, wake, stopVars>>
+        /\ UNCHANGED <<cancelled, queueVars, epc, assembling, rows, wake, stopVars>>
 
 \* admitBatch: batchAssembling = true, then the start of fillSlots, which
 \* moves everything in requestQ to pendingJobs.
@@ -510,7 +507,7 @@ AdmitBatch ==
     /\ requestQ' = <<>>
     /\ jpc' = [j \in Jobs |-> IF j \in Range(requestQ) THEN "pending" ELSE jpc[j]]
     /\ UNCHANGED <<chanVars, closes, resv, result, streams, delta, cancelled,
-                   slotVars, workVars, todo, rows, prefPicked, wake, stopVars>>
+                   slotVars, workVars, todo, rows, wake, stopVars>>
 
 \* startSlot succeeds: reset, bind the job, and consume or clear whatever
 \* resident sequence the slot held.
@@ -550,10 +547,15 @@ FillSlots ==
                              \/ StartSlot(s, j)
                              \/ SlotErrors /\ Finish(s, j, FALSE)
                         /\ UNCHANGED pendingJobs
-    /\ UNCHANGED <<cancelled, requestQ, assembling, rows, prefPicked, wake, stopVars>>
+    /\ UNCHANGED <<cancelled, requestQ, assembling, rows, wake, stopVars>>
 
-\* stageGeneration and stageTextPrefill, one slot.  Every generating slot
-\* adds a row; one prefilling slot per batch does.  Both check the request
+\* stageGeneration runs first.  stageTextPrefill then shares the remaining
+\* budget across prompts.  Each slot gets at most one turn, even when the
+\* cursor wraps.  A cancelled or failed slot adds no rows, so the next
+\* slot can still use the budget.
+OnlyPrefillLeft == \A s \in todo : sphase[s] = "prefill"
+
+\* stageGeneration and stageTextPrefill, one slot.  Both check the request
 \* context first, and addPrefillChunk also checks shutdownCh.
 \*
 \* A prefilling slot can also fail on its own while the batch is assembled:
@@ -566,30 +568,21 @@ Stage(s) ==
     IN  /\ epc = "stage"
         /\ s \in todo
         /\ todo' = todo \ {s}
-        /\ IF sphase[s] = "gen"
-           THEN IF cancelled[j]
-                THEN Finish(s, j, FALSE) /\ UNCHANGED <<rows, prefPicked>>
-                ELSE \/ /\ rows' = rows \cup {<<s, j>>}
-                        /\ Skip
-                        /\ UNCHANGED prefPicked
-                     \/ /\ SlotErrors
-                        /\ Finish(s, j, FALSE)
-                        /\ UNCHANGED <<rows, prefPicked>>
-           ELSE \/ IF prefPicked
-                   THEN Skip /\ UNCHANGED <<rows, prefPicked>>
-                   ELSE /\ prefPicked' = TRUE
-                        /\ IF cancelled[j] \/ shutClosed
-                           THEN Finish(s, j, FALSE) /\ UNCHANGED rows
-                           ELSE rows' = rows \cup {<<s, j>>} /\ Skip
-                \/ /\ SlotErrors
-                   /\ Finish(s, j, FALSE)
-                   /\ UNCHANGED <<rows, prefPicked>>
+        /\ \/ /\ sphase[s] = "gen" \/ OnlyPrefillLeft
+              /\ IF cancelled[j] \/ (sphase[s] = "prefill" /\ shutClosed)
+                 THEN Finish(s, j, FALSE) /\ UNCHANGED rows
+                 ELSE rows' = rows \cup {<<s, j>>} /\ Skip
+           \/ /\ SlotErrors
+              /\ Finish(s, j, FALSE)
+              /\ UNCHANGED rows
         /\ UNCHANGED <<cancelled, queueVars, epc, assembling, wake, stopVars>>
 
-\* decodeBatch.  An empty batch is not decoded.
+\* decodeBatch.  Generation can fill the batch, or a prompt can use the
+\* last of the shared budget.  In either case the remaining prompts wait
+\* for the next batch.  An empty batch cannot defer work or be decoded.
 DecodeBatch ==
     /\ epc = "stage"
-    /\ todo = {}
+    /\ todo = {} \/ (rows # {} /\ OnlyPrefillLeft)
     /\ assembling' = FALSE
     /\ IF rows = {}
        THEN epc' = "top" /\ UNCHANGED todo
@@ -599,7 +592,7 @@ DecodeBatch ==
                /\ epc' = "failed"
                /\ todo' = {s \in Slots : sactive[s]}
     /\ Skip
-    /\ UNCHANGED <<cancelled, queueVars, rows, prefPicked, wake, stopVars>>
+    /\ UNCHANGED <<cancelled, queueVars, rows, wake, stopVars>>
 
 \* processBatch after a failed decode: finishSlot(s, err) for every slot.
 \* finishSlot does nothing for a slot that is not active.
@@ -608,8 +601,7 @@ DecodeFailed(s) ==
     /\ s \in todo
     /\ todo' = todo \ {s}
     /\ Finish(s, sjob[s], FALSE)
-    /\ UNCHANGED <<cancelled, queueVars, epc, assembling, rows, prefPicked,
-                   wake, stopVars>>
+    /\ UNCHANGED <<cancelled, queueVars, epc, assembling, rows, wake, stopVars>>
 
 \* chatJob.send for a response that is not terminal.
 SendDelta(j) ==
@@ -655,8 +647,7 @@ CommitBatch(s) ==
                 \/ /\ todo' = todo \ {s}
                    /\ \/ Finish(s, j, TRUE)
                       \/ (cancelled[j] \/ SlotErrors) /\ Finish(s, j, FALSE)
-        /\ UNCHANGED <<cancelled, queueVars, epc, assembling, rows, prefPicked, wake,
-                       stopVars>>
+        /\ UNCHANGED <<cancelled, queueVars, epc, assembling, rows, wake, stopVars>>
 
 \* The end of processBatch.
 BatchDone ==
@@ -665,7 +656,7 @@ BatchDone ==
     /\ epc' = "top"
     /\ rows' = {}
     /\ Skip
-    /\ UNCHANGED <<cancelled, queueVars, todo, assembling, prefPicked, wake, stopVars>>
+    /\ UNCHANGED <<cancelled, queueVars, todo, assembling, wake, stopVars>>
 
 \* drainSlots, one slot: wait for its worker, finish it, clear its resident
 \* sequence.  The engine is stopping, so finishSlot does not park.
@@ -682,8 +673,7 @@ DrainSlots(s) ==
            ELSE /\ resident' = [resident EXCEPT ![s] = NoJob]
                 /\ UNCHANGED <<chanVars, acctVars, sjob, sactive, sphase, sdeliv,
                                dfin, quar, workVars>>
-        /\ UNCHANGED <<cancelled, queueVars, epc, assembling, rows,
-                       prefPicked, wake, stopVars>>
+        /\ UNCHANGED <<cancelled, queueVars, epc, assembling, rows, wake, stopVars>>
 
 \* drainSlots: fail every job in pendingJobs and requestQ, then processLoop
 \* returns and closes loopDone.
@@ -695,7 +685,7 @@ DrainJobs ==
     /\ requestQ' = <<>>
     /\ epc' = "exited"
     /\ UNCHANGED <<cancelled, slotVars, workVars, fillQ, todo, assembling,
-                   rows, prefPicked, wake, stopVars>>
+                   rows, wake, stopVars>>
 
 EngineStep ==
     \/ Loop \/ LoopWait \/ AdmitBatch \/ FillSlots \/ DecodeBatch \/ BatchDone
@@ -712,7 +702,7 @@ StopBegin ==
     /\ stopped' = TRUE
     /\ spc' = "close"
     /\ UNCHANGED <<chanVars, acctVars, cancelled, slotVars, workVars,
-                   queueVars, epc, todo, assembling, rows, prefPicked, wake,
+                   queueVars, epc, todo, assembling, rows, wake,
                    admClosed, shutClosed>>
 
 \* close(admissionCh).
@@ -721,7 +711,7 @@ StopCloseAdmission ==
     /\ admClosed' = TRUE
     /\ spc' = "lock"
     /\ UNCHANGED <<chanVars, acctVars, cancelled, slotVars, workVars,
-                   queueVars, epc, todo, assembling, rows, prefPicked, wake,
+                   queueVars, epc, todo, assembling, rows, wake,
                    stopped, shutClosed>>
 
 \* admissionMu.Lock, close(shutdownCh), Unlock.  The lock is granted only
@@ -732,7 +722,7 @@ StopBarrier ==
     /\ shutClosed' = TRUE
     /\ spc' = "wait"
     /\ UNCHANGED <<chanVars, acctVars, cancelled, slotVars, workVars,
-                   queueVars, epc, todo, assembling, rows, prefPicked, wake,
+                   queueVars, epc, todo, assembling, rows, wake,
                    stopped, admClosed>>
 
 \* <-loopDone.
@@ -741,7 +731,7 @@ StopReturn ==
     /\ epc = "exited"
     /\ spc' = "done"
     /\ UNCHANGED <<chanVars, acctVars, cancelled, slotVars, workVars,
-                   queueVars, epc, todo, assembling, rows, prefPicked, wake,
+                   queueVars, epc, todo, assembling, rows, wake,
                    stopped, admClosed, shutClosed>>
 
 StopStep == StopCloseAdmission \/ StopBarrier \/ StopReturn
@@ -808,6 +798,17 @@ QueuedOnce ==
 RowsMatchOwner ==
     /\ \A r \in rows : sactive[r[1]] => sjob[r[1]] = r[2]
     /\ \A r1, r2 \in rows : r1[1] = r2[1] => r1[2] = r2[2]
+
+\* Text can use only the capacity left after stageGeneration.
+GenerationFirst ==
+    (epc = "stage" /\ \E s \in todo : sphase[s] = "gen") =>
+        \A r \in rows : sphase[r[1]] = "gen"
+
+\* After a successful decode, every staged prompt waits for its own
+\* commit until it leaves prefill.  A deferred prompt must not advance.
+PrefillMatchesDecode ==
+    epc = "commit" => \A s \in Slots : sphase[s] = "prefill" =>
+        (s \in todo <=> <<s, sjob[s]>> \in rows)
 
 \* batchgen_engine.go: a slot released while a batch is assembling "must not
 \* be reassigned in the same iteration".  This restates the check in
