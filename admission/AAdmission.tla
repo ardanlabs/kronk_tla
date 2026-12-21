@@ -19,6 +19,6 @@ IndInv ==
     /\ StreamLifetime
     /\ NoRequestAfterMarked
     /\ UnloadOkMeansFreed
-    /\ upc = "model" => flag
-    /\ freed => flag /\ mActive = 0
+    /\ ShutdownConsistent
+    /\ freed => mActive = 0
 =============================================================================

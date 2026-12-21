@@ -235,26 +235,38 @@ Reproduced against Kronk and filed:
 | ------------------------------------------------------------------- | ------------------------------- | -------------------------------------------------------------- |
 | An abandoned IMC append left a stale rollback point                 | `imc`: `RollbackPaired`         | Fixed in [#1303](https://github.com/ardanlabs/kronk/pull/1303) |
 | A request for a model that is still unloading fails                 | `pool`: `NoDuplicateKeyError`   | Fixed in [#1306](https://github.com/ardanlabs/kronk/pull/1306) |
-| Concurrent first requests load more models than the pool's limit    | `pool`: `CapRespected`          | [#1301](https://github.com/ardanlabs/kronk/issues/1301)        |
-| A failed `Unload` leaves the model in memory with no way to free it | `admission`: `CanRetryUnload`   | [#1302](https://github.com/ardanlabs/kronk/issues/1302)        |
+| Concurrent cold loads exceeded the pool's item limit                | `pool`: `CapRespected`          | Fixed [#1301](https://github.com/ardanlabs/kronk/issues/1301) |
+| A failed `Unload` prevented a second cleanup attempt                 | `admission`: `CanRetryUnload`   | Fixed [#1302](https://github.com/ardanlabs/kronk/issues/1302) |
+| An acquire after invalidation returned a retired handle             | `pool`: `NoRetiredResult`       | Fixed [#1312](https://github.com/ardanlabs/kronk/issues/1312) |
+| A partial PCM sample survived a stream reset                        | `bucky`: `FreshFrame`           | Fixed [#1313](https://github.com/ardanlabs/kronk/issues/1313) |
+| A media worker rendered a different prefix from the validated plan  | `imc`: `PublishedConsistent`    | Fixed [#1314](https://github.com/ardanlabs/kronk/issues/1314) |
+| Rejected loads lost their reservation when cleanup failed           | `lifecycle`: `ReservationCoversNative` | Fixed [#1315](https://github.com/ardanlabs/kronk/issues/1315) |
+| An empty rendered prompt makes no progress before the deadline      | `batch`: `JobTerminates`        | [#1318](https://github.com/ardanlabs/kronk/issues/1318)       |
+| A callback unloading another handle waits past the request deadline | `malina`: `RequestEnds`         | [#1319](https://github.com/ardanlabs/kronk/issues/1319)       |
+| Retrying a cancelled append saves the previous DFlash2 draft with a longer target | `imc`: `SavedPair` | [#1320](https://github.com/ardanlabs/kronk/issues/1320) |
 
-[Kronk PR #1316](https://github.com/ardanlabs/kronk/pull/1316) addressed
-`ColdLoadCap`, `InterruptedUnload`, `LateJoin`, `ResetPCM` and `RenderIdentity`
-after the revision in `kronk.reviewed`. The models still check the earlier
-behavior. See [the drift report](https://github.com/ardanlabs/kronk_tla/issues/7).
+The regression checks for [Kronk PR #1316](https://github.com/ardanlabs/kronk/pull/1316)
+run in ordinary CI. A failed unload can be retried without reopening admission.
+An eviction that restores such a handle can still leave an unusable cache
+entry. `CacheHoldsUsable` tracks that separate case.
 
-These additional focused scenarios run in normal CI. A trace alone does not
-establish that the input or timing occurs in a real application.
+Three focused checks still need a reproduction with unmodified dependencies.
+`ExpiryRace` required pausing Otter between its clock check and its deadline
+update. `CachedMalina` and `SpeechOutput` required injecting a native error.
+Ordinary cancellation did not trigger either error. These checks remain in
+normal CI alongside the reproduced cases.
 
 | Config | Rule | Contract |
 | --- | --- | --- |
+| `ColdLoadCap` | `CapRespected` | An unpublished load already occupies an item slot. |
+| `InterruptedUnload` | `CanRetryUnload` | Cleanup can be retried after it times out. |
 | `LateJoin` | `NoRetiredResult` | An acquire started after successful invalidation cannot receive the unloaded handle. |
 | `ExpiryRace` | `FreshWait` | A deadline refresh cannot strand a caller waiting for eviction of the now-visible entry. Go bounds this wait at 60 seconds. |
 | `BatchEngineEmpty` | `JobTerminates` | If tokenization returns a non-nil empty slice, a job still finishes or fails. |
 | `ResetPCM` | `FreshFrame` | After reset, a new PCM frame contains no byte from the previous session, even with an empty queue. |
 | `CachedMalina` | `NoDeadHit` | A same-ID cache hit cannot return a handle already closed by a native failure. |
 | `CallbackGate` | `RequestEnds` | A synchronous progress handler unloading a separate idle upscaler cannot block generation forever. |
-| `RenderIdentity` | `PublishedConsistent` | The media snapshot represents the validated prefix even if a template reads the clock again. |
+| `RenderIdentity` | `PublishedConsistent` | The media worker uses the validated prompt and media even when the clock advances. |
 | `DraftSave` | `SavedPair` | After cancellation and retry, a saved draft, if present, matches the target prefix. |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
 
@@ -264,7 +276,7 @@ Additional historical findings:
 | -------------------------------------------------------------------------------------- | ---------------------------------------------------- |
 | A Bucky stream `Reset` can leave audio fed before it in the session after it           | `bucky`: `ResetIsolatesAudio`                        |
 | A failed eviction leaves a closed Malina handle in the pool's cache                    | `malina`: `FailedUnloadKeepsHandleOpen`              |
-| A handle rejected by validation whose unload then fails leaks its native model         | `lifecycle`: `ReservationCoversNative`               |
+| Failed eviction can restore a handle that rejects new requests                        | `lifecycle`: `CacheHoldsUsable`                      |
 | A cancelled request that arrives during an unload waits for the unload                 | `admission`: `CancelledEntryEnds`                    |
 | A stream closes without a terminal event on stop (direct `model.Model` callers only)   | `batch`: `TerminalBeforeCloseOnStop`                 |
 | Bucky `Reset` returns nil after a failed flush; a `Feed` that overlaps `Close` is lost | `bucky`: `ResetNilMeansApplied`, `NoAudioLeftBehind` |

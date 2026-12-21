@@ -3,6 +3,8 @@
 # ignored. drift.sh reports a spec when one of its paths changed in Kronk
 # since the commit in kronk.reviewed.
 pool sdk/pool/engine
+pool sdk/kronk/kronk.go
+pool sdk/kronk/admission.go
 pool go.mod
 
 admission sdk/kronk/admission.go
@@ -63,6 +65,8 @@ media sdk/kronk/model/batchgen_shutdown.go
 imc go.mod
 imc sdk/kronk/model/chat.go
 imc sdk/kronk/model/prompts.go
+imc sdk/kronk/model/prompt_plan.go
+imc sdk/kronk/model/batchgen_slot.go
 imc sdk/kronk/model/caching.go
 imc sdk/kronk/model/caching_imc.go
 imc sdk/kronk/model/caching_imc_hash.go
@@ -76,7 +80,9 @@ imc sdk/kronk/model/caching_imc_tokens.go
 imc sdk/kronk/model/caching_imc_media_tokens.go
 imc sdk/kronk/model/imc_checkpoint.go
 imc sdk/kronk/model/speculation_checkpoint.go
+imc sdk/kronk/model/speculation_runtime.go
 imc sdk/kronk/model/dflash2.go
+imc sdk/kronk/model/dflash2_runtime_hooks.go
 imc sdk/kronk/model/internal/speculation/dflash2
 imc sdk/kronk/model/batchgen_slot_start.go
 
@@ -88,6 +94,7 @@ imcsystem sdk/kronk/model/speculation_checkpoint.go
 imcsystem sdk/kronk/model/batchgen_slot_start.go
 
 bucky sdk/bucky
+bucky go.mod
 
 malina sdk/malina
 malina sdk/pool/engine

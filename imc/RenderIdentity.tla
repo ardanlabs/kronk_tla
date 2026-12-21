@@ -14,59 +14,78 @@ CONSTANTS
 
 ASSUME /\ Jobs = {J} /\ Sessions = {S}
        /\ Persistence = {FALSE} /\ ~RollbackPoints
+       /\ MaxContent = 4
+
+\* Two possible clock strings and two possible media payloads. Encode each
+\* pair as a distinct content ID for IMCPublication's metadata and bytes.
+Content(text, media) == 2 * (text - 1) + media
 
 VARIABLES
     \* @type: Int;
     clock,    \* distinct text in the stable prefix, e.g. strftime_now('%S')
     \* @type: Int;
+    prompt,   \* job.imcMediaPrompt, with a fixed marker for one attachment
+    \* @type: {text: Int, media: Int};
+    plan,     \* job.imcPromptPlan: logical prefix and retained mediaBytes
+    \* @type: Int;
     decoded   \* prefix represented by the worker's native chunks
 
 RenderTypeOK ==
     /\ TypeOK
-    /\ clock \in 1..MaxContent
+    /\ clock \in 1..2
+    /\ prompt \in 1..2
+    /\ plan \in [text : 1..2, media : 1..2]
     /\ decoded \in 0..MaxContent
 
 \* prepareCacheAndPrompt (chat.go) and processIMCMediaTokenPlan
 \* (caching_imc_media_tokens.go): take the branch where actual and stable
 \* renders see the same second, with a nonempty text-only generation tail.
-\* Thus the stable plan is content 1, the first ID assigned by PrepDone.
-\* The job carries both imcPromptPlan and the stable document imcMediaCacheD.
+\* Keep the stable render alongside the plan built from it, not the document.
 Initial ==
     /\ Init
-    /\ clock = 1
+    /\ clock \in 1..2
+    /\ prompt = clock
+    /\ \E m \in 1..2 : plan = [text |-> clock, media |-> m]
     /\ decoded = 0
 
-\* Jinja's builtinStrftimeNow reads the wall clock at each render. Only
-\* changes between the validated plan and worker render matter here.
+\* Time can still advance between validation and worker setup.
 Tick ==
     /\ job[J].pc = "queued"
-    /\ clock < MaxContent
+    /\ clock < 2
     /\ clock' = clock + 1
-    /\ UNCHANGED <<vars, decoded>>
+    /\ UNCHANGED <<vars, prompt, plan, decoded>>
 
 \* queueMediaSetup (batchgen_media_prepare.go) calls newIMCMediaPreparation
-\* (caching_imc_media.go). It renders the document again before the batch
-\* loop resumes. Collapse that render, tokenization and handoff into one step.
+\* (caching_imc_media.go) with the saved prompt and the plan's mediaBytes.
+\* Tokenization no longer calls createPrompt or reads the current clock.
 Worker ==
     /\ WriterStart(J)
-    /\ decoded' = clock
-    /\ UNCHANGED clock
+    /\ decoded' = Content(prompt, plan.media)
+    /\ UNCHANGED <<clock, prompt, plan>>
 
-\* advanceIMCMediaPreparation (batchgen_imc_prepare.go) commits the original
-\* job.imcPromptPlan in PrepDone. But finishStartSlot (batchgen_slot_start.go)
-\* extracts what advanceIMCMediaChunk actually decoded. Replace the base
-\* SnapshotFill's assumption that these two sources are interchangeable.
+\* advanceIMCMediaPreparation (batchgen_imc_prepare.go): specialize PrepDone
+\* for one cold build. The plan supplies the ID, not the order of allocation.
+CommitPlan ==
+    /\ job[J].pc = "prep" /\ loop = NoJob
+    /\ next' = Content(plan.text, plan.media)
+    /\ ses' = [ses EXCEPT ![S].meta = next', ![S].dig = 0]
+    /\ job' = [job EXCEPT ![J].pc = "committed"]
+    /\ loop' = J
+    /\ UNCHANGED <<store, keys, storage, clock, prompt, plan, decoded>>
+
+\* finishStartSlot (batchgen_slot_start.go) extracts what advanceIMCMediaChunk
+\* decoded, independently of the metadata committed above.
 Extract ==
     /\ job[J].pc = "snap"
     /\ ses' = [ses EXCEPT ![S].bytes = decoded]
     /\ job' = [job EXCEPT ![J].pc = "pub"]
-    /\ UNCHANGED <<store, keys, next, loop, storage, clock, decoded>>
+    /\ UNCHANGED <<store, keys, next, loop, storage, clock, prompt, plan, decoded>>
 
 \* Publish uses the plan for the digest (caching_imc_hash.go). Stop there:
 \* PublishedConsistent checks metadata, digest and bytes once visible.
 Transition ==
-    \/ Tick \/ Worker \/ Extract
+    \/ Tick \/ Worker \/ CommitPlan \/ Extract
     \/ /\ \/ PlanMiss(J, S) \/ ResetStores(J, TRUE) \/ ResetDone(J)
-          \/ PrepDone(J) \/ SnapshotPrepare(J, TRUE) \/ Publish(J)
-       /\ UNCHANGED <<clock, decoded>>
+          \/ SnapshotPrepare(J, TRUE) \/ Publish(J)
+       /\ UNCHANGED <<clock, prompt, plan, decoded>>
 ===========================================================================

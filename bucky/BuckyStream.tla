@@ -18,7 +18,7 @@
 (* voice-activity detector (when a heartbeat decodes, and whether it       *)
 (* commits, is a free choice); the heartbeat period; how many events and   *)
 (* batches the channels hold (InCap and EventsCap stand for 64 and 16);    *)
-(* FeedPCM and its partial frames (checked in ResetPCM.tla); empty feeds  *)
+(* FeedPCM conversion state (checked in ResetPCM.tla); empty feeds         *)
 (* (they return nil at once); event ordering (one goroutine sends on one  *)
 (* channel, so they arrive in the order sent); a failure of the Silero     *)
 (* detector in process (it ends the worker like a failed decode, and is    *)
@@ -323,9 +323,9 @@ EmitDrop ==
                    gone, failed, resetFailed, errQueued, sentOnClosed,
                    sentAfterError, mixed, okButFailed>>
 
-\* doReset: the buffer and the session state are cleared.  Then the
-\* EventReset, when configured; otherwise doReset returns and run closes
-\* rr.done.
+\* doReset clears worker state and signals resetPCM for the producer's next
+\* conversion (ResetPCM.tla). Neither operation drains batches already in
+\* s.inC. Then EventReset, if configured; otherwise run closes rr.done.
 ResetClear ==
     /\ w = "reset2"
     /\ buf' = "empty"

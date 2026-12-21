@@ -99,9 +99,10 @@ run() {
 # Directory, module, config, proof mode or number of transitions.
 # induction proves IndInv. Add +rules to check the config's full list too.
 run pool APoolEngine APoolEngine induction
-run pool APoolEngine ColdLoadCap 14 --next=ColdLoadStep
-run pool LateJoin LateJoin 14
-run pool ExpiryRace ExpiryRace 16
+# Count slot reservation before loading and allow the shared flight to retry.
+run pool APoolEngine ColdLoadCap 16 --next=ColdLoadStep
+run pool LateJoin LateJoin 33
+run pool ExpiryRace ExpiryRace 18
 run admission AAdmission Admission induction+rules
 run admission AAdmission AAdmission induction+rules
 run lifecycle ALifecycle Lifecycle induction+rules
