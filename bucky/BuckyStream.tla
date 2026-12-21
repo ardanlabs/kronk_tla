@@ -38,9 +38,13 @@
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Str);
     Closers,        \* goroutines that call Close
+    \* @type: Int;
     InCap,          \* cap(s.inC)
+    \* @type: Int;
     EventsCap,      \* cap(s.events)
+    \* @type: Bool;
     EmitResetEvent  \* StreamConfig.EmitResetEvent
 
 ASSUME /\ InCap \in Nat \ {0}
@@ -48,32 +52,57 @@ ASSUME /\ InCap \in Nat \ {0}
        /\ EmitResetEvent \in BOOLEAN
 
 VARIABLES
+    \* @type: Str;
     w,            \* where the worker is
+    \* @type: Str;
     job,          \* what the worker is decoding or emitting for
+    \* @type: Str;
     pend,         \* the event a blocked emitEvent is holding
+    \* @type: Str;
     buf,          \* s.buf: "empty" or "some"
+    \* @type: Bool;
     bufStale,     \* s.buf holds audio fed before a Reset that has been applied
+    \* @type: Int;
     inQ,          \* len(s.inC)
+    \* @type: Int;
     inStale,      \* how many of the oldest batches in s.inC were fed before
                   \* a Reset that the worker has taken
+    \* @type: Int;
     evQ,          \* len(s.events)
+    \* @type: Int;
     evCloses,     \* how many times close(s.events) ran
+    \* @type: Int;
     doneCloses,   \* how many times close(s.doneC) ran
+    \* @type: Int;
     released,     \* how many times s.release ran
+    \* @type: Bool;
     closeReq,     \* s.closeC is closed
+    \* @type: Str -> Str;
     cpc,          \* cpc[c]: where Close caller c is
+    \* @type: Str;
     p,            \* where the producer is
+    \* @type: Str;
     pres,         \* what the producer's last call returned
+    \* @type: Bool;
     pexp,         \* the context of the producer's current call is done
+    \* @type: Bool;
     rdone,        \* the done channel of the Reset in hand is closed
+    \* @type: Bool;
     gone,         \* the consumer has stopped reading
+    \* @type: Bool;
     failed,       \* a decode has failed
+    \* @type: Bool;
     resetFailed,  \* the flush of the Reset in hand failed
+    \* @type: Bool;
     errQueued,    \* an EventError was put on s.events
     \* What has gone wrong so far; the rules below say these stay FALSE.
+    \* @type: Bool;
     sentOnClosed,   \* a send on s.events after close(s.events)
+    \* @type: Bool;
     sentAfterError, \* an event was put on s.events after the EventError
+    \* @type: Bool;
     mixed,          \* a decode ran over audio fed before an applied Reset
+    \* @type: Bool;
     okButFailed     \* Reset returned nil though its flush had failed
 
 vars == <<w, job, pend, buf, bufStale, inQ, inStale, evQ, evCloses, doneCloses,
@@ -142,6 +171,7 @@ Init ==
 
 closeVars == <<closeReq, cpc>>
 prodVars == <<p, pres, pexp>>
+\* @type: <<Int, Int, Int>>;
 exitVars == <<evCloses, doneCloses, released>>
 audioVars == <<buf, bufStale, inQ, inStale>>
 

@@ -14,10 +14,14 @@ A race test finds an interleaving only when the scheduler happens to produce
 it. TLC finds it whenever it exists within the bounds of the model, which are
 small on purpose: two or three clients, keys or slots.
 
-**The checker proves the model, not the Go code.** A model is hand-written
-from the code and is only as good as its match with it. A passing run means
-the design holds as modelled, within those bounds. A failing run is a
-candidate defect until it is reproduced against the real code.
+[Apalache](https://apalache-mc.org/) checks the same models symbolically.
+It can prove safety rules by induction without visiting every reachable
+state. For example, it checks admission with eight callers competing for
+two permits, twice the caller count of the ordinary TLC run.
+
+**Both checkers verify the model, not the Go code.** A model is hand-written
+from the code and is only as good as its match with it. Reproduce a failing
+execution against the real code before reporting a defect.
 
 ## Keeping up with Kronk
 
@@ -44,16 +48,17 @@ write the new commit to `kronk.reviewed`.
 
 ### When a check fails
 
-A failing run opens an issue in this repository, so it is not missed:
+The following failures open an issue in this repository:
 
 | Check         | Runs on                                  | Issue label   |
 | ------------- | ---------------------------------------- | ------------- |
 | `Kronk drift` | every push to Kronk's `main`             | `kronk-drift` |
-| `TLA+`        | every push to `main` here (not on a PR)  | `tla-failure` |
+| `TLA+` (TLC)  | every push to `main` here (not on a PR)  | `tla-failure` |
 
 There is one open issue per label. A later failing run rewrites its body and
 comments when the report changed; the next passing run closes it.
-`report.sh` does this.
+`report.sh` does this. Apalache runs independently in the same workflow.
+Its failures turn CI red without opening or updating issues.
 
 Nothing is opened in Kronk automatically. A drift failure says a model needs
 a review, not that Kronk has a defect. A rule that fails after that review is
@@ -135,6 +140,8 @@ these models.
 | ----------------- | ------------------------------------------------------------------------- | --------------- |
 | `<Name>.tla`      | The model and its rules.                                                  |                 |
 | `MC<Name>.tla`    | Definitions only the checker needs (symmetry, constant values).           |                 |
+| `A<Name>.tla`     | Apalache proof, extending the model with supporting invariants.           | must pass       |
+| `A<Name>.cfg`     | Separate bounds or constants when the proof needs them.                   | must pass       |
 | `<Name>.cfg`      | Safety and focused scenario checks, including progress when specified.    | must pass       |
 | `<Name>Live*.cfg` | Liveness rules that must hold: "this eventually happens". Smaller bounds. | must pass       |
 | `<Name>Known.cfg` | Historical counterexamples, including documented limits.                  | per-rule trace  |
@@ -145,6 +152,8 @@ config keeps one failure from hiding the other checks in that directory.
 intentional limits. They are not bug reports.
 
 ## Running
+
+### TLC
 
 Needs Java 11 or later. The script downloads the TLA+ tools jar once, at a
 pinned version, and verifies its checksum.
@@ -162,7 +171,49 @@ rule on its own and checks the violation name and TLC exit status. If a
 rule now holds, review it and promote it to an ordinary check. A parse
 error, deadlock or different violation cannot stand in for its trace.
 
+### Apalache
+
+Use Java 25 (as in CI), `shasum`, `tar` and an authenticated GitHub CLI
+(`gh auth login` for the first download). The script verifies the pinned
+release and caches it in `${XDG_CACHE_HOME:-$HOME/.cache}/kronk_tla/apalache`.
+
+```shell
+./apalache.sh                 # all symbolic checks
+./apalache.sh admission       # four and eight callers
+./apalache.sh AAdmission.cfg  # only the eight-caller proof
+./apalache.sh ColdLoadCap     # two cold loads before publication
+```
+
+The runner prints each result and exits nonzero if any check fails. It
+reads the constants from the named config. Each proof module selects its
+safety rules explicitly. When adding a TLC invariant, include it in the
+corresponding proof or check it separately with `induction+rules`. For
+`SPECIFICATION Spec` it checks `Init` and `Next` directly. TLC still checks
+fairness, liveness, deadlocks, historical traces and rules using `ENABLED`,
+such as `CanRetryUnload` and `InitRetryable`.
+
+- **Induction** checks that `Init` establishes `IndInv` and that every
+  `Next` step preserves it. `IndInv` includes the safety rules or implies
+  them in a separate check (`induction+rules`). This covers any number of
+  steps for the configured constants, not arbitrary numbers of callers,
+  slots or keys. For the IMC models, `IndInit` describes the same states
+  field by field to avoid enumerating all possible records.
+- **Bounded checks** start from the scenario's initial states. A pass only
+  covers the reported number of transitions. Two searches restrict the
+  schedule. `ColdLoadCap` pauses one load before publication while another
+  tries to load. `SpeechOutput` cancels a caller between the output read and
+  error classification, then submits a second job. TLC checks both scenarios
+  without those scheduling restrictions.
+
 ## Reading a failure
+
+Apalache prints the violating states and `InvariantViolation` when it finds
+a counterexample. A bounded trace starts at the scenario's initial state.
+A failed preservation or implication check can start in a state that the
+model cannot reach. Try to reach it from `Init` before treating it as a bug.
+If the proof lacks a fact, add it to the invariant and prove it too. A type
+error, unsupported operator or timeout also fails CI but provides no evidence
+of a model violation.
 
 TLC prints the broken rule, then numbered states. Each state names the action
 that led to it (`<Load line 207 ...>`) and the value of every variable after
@@ -187,10 +238,13 @@ Reproduced against Kronk and filed:
 | Concurrent first requests load more models than the pool's limit    | `pool`: `CapRespected`          | [#1301](https://github.com/ardanlabs/kronk/issues/1301)        |
 | A failed `Unload` leaves the model in memory with no way to free it | `admission`: `CanRetryUnload`   | [#1302](https://github.com/ardanlabs/kronk/issues/1302)        |
 
-Focused scenarios checked in normal CI, in addition to `ColdLoadCap` and
-`InterruptedUnload` for the two open issues above. These are contracts on
-the model. A trace alone does not establish that the input or timing occurs
-in a real application.
+[Kronk PR #1316](https://github.com/ardanlabs/kronk/pull/1316) addressed
+`ColdLoadCap`, `InterruptedUnload`, `LateJoin`, `ResetPCM` and `RenderIdentity`
+after the revision in `kronk.reviewed`. The models still check the earlier
+behavior. See [the drift report](https://github.com/ardanlabs/kronk_tla/issues/7).
+
+These additional focused scenarios run in normal CI. A trace alone does not
+establish that the input or timing occurs in a real application.
 
 | Config | Rule | Contract |
 | --- | --- | --- |
@@ -217,9 +271,13 @@ Additional historical findings:
 
 ## Adding a spec
 
-Add the runs to `RUNS` in `check.sh` and the source paths, including shared
-dependencies, to `kronk.paths`. For a new directory, add it to the matrix
-in `.github/workflows/tla.yml` and skip the historical step for it.
+Add the TLC runs to `RUNS` in `check.sh`, the symbolic checks to `apalache.sh`
+and the source paths, including shared dependencies, to `kronk.paths`. For a
+new directory, add it to the shared matrix in `.github/workflows/tla.yml`
+and skip the historical step for it if there are no historical traces.
+Use `\* @type:` comments on constants and variables in the shared model.
+Keep proof-only predicates in the `A` module so both checkers use the same
+actions.
 
 Conventions the existing specs follow:
 

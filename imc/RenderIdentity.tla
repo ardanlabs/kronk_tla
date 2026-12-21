@@ -6,13 +6,19 @@
 (* This checks publication, not a subsequent hit or generated output.     *)
 EXTENDS IMCPublication
 
-CONSTANTS J, S
+CONSTANTS
+    \* @type: Str;
+    J,
+    \* @type: Str;
+    S
 
 ASSUME /\ Jobs = {J} /\ Sessions = {S}
        /\ Persistence = {FALSE} /\ ~RollbackPoints
 
 VARIABLES
+    \* @type: Int;
     clock,    \* distinct text in the stable prefix, e.g. strftime_now('%S')
+    \* @type: Int;
     decoded   \* prefix represented by the worker's native chunks
 
 RenderTypeOK ==

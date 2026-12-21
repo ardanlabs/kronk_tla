@@ -56,14 +56,23 @@
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Str);
     Entries,                 \* Model.imcSystemCaches; the capacity of the pool
+    \* @type: Set(Str);
     Jobs,                    \* concurrent requests
+    \* @type: Set(Str);
     Prefixes,                \* distinct rendered System prefixes
+    \* @type: Bool;
     DraftKV,                 \* TRUE: the drafter keeps its own KV (draftKVExternalizer)
+    \* @type: Bool;
     SerialBatchLoop,         \* TRUE: one batch loop runs restores and builds one at a time
+    \* @type: Bool;
     UnloadWaitsForRequests,  \* TRUE: Unload runs only when no request is in flight
+    \* @type: Str;
     NoEntry,
+    \* @type: Str;
     NoJob,
+    \* @type: Str;
     NoPrefix
 
 ASSUME /\ DraftKV \in BOOLEAN
@@ -74,9 +83,16 @@ ASSUME /\ DraftKV \in BOOLEAN
        /\ NoPrefix \notin Prefixes
 
 VARIABLES
+    (* @typeAlias: entry = {tok: Str, btok: Str, bytes: Str, draft: Str,
+                            building: Bool, pins: Int};
+       @type: Str -> $entry; *)
     ent,       \* ent[e]: one imcSystemCache; cacheMu guards all but the bytes
+    (* @type: Str -> {pc: Str, kind: Str, pre: Str, ent: Str,
+                      pinned: Bool, cancelled: Bool}; *)
     job,       \* job[j]: one request, from planning until it leaves the pool
+    \* @type: Str;
     loop,      \* the job whose synchronous section the batch loop is in
+    \* @type: Bool;
     unloaded   \* Model.Unload has closed the stores
 
 vars == <<ent, job, loop, unloaded>>
@@ -113,13 +129,15 @@ BuildPCs == {"breset", "bfill", "bdraft", "bpub", "abort", "abort2"}
 
 PCs == {"idle", "queued"} \cup RestorePCs \cup BuildPCs
 
+Kinds == {"none", "restore", "build"}
+
 TypeOK ==
     /\ ent \in [Entries ->
                   [tok : Content, btok : Content, bytes : Content,
                    draft : Content, building : BOOLEAN,
                    pins : 0..Cardinality(Jobs)]]
     /\ job \in [Jobs ->
-                  [pc : PCs, kind : {"none", "restore", "build"},
+                  [pc : PCs, kind : Kinds,
                    pre : Content, ent : Entries \cup {NoEntry},
                    pinned : BOOLEAN, cancelled : BOOLEAN]]
     /\ loop \in Jobs \cup {NoJob}
@@ -134,6 +152,7 @@ Init ==
 -----------------------------------------------------------------------------
 \* imcFindSystemCache's test: a planner can pin this entry for prefix
 \* ent[e].tok.
+\* @type: (Str -> $entry, Str) => Bool;
 VisibleIn(E, e) ==
     /\ ~E[e].building
     /\ E[e].tok # NoPrefix
@@ -448,11 +467,13 @@ VisibleComplete ==
 \* prefixes in RAM." and "never advance it with user content."  While an
 \* entry stays visible its prefix, its bytes and its draft bytes do not
 \* change; the only way to change them is to hide the entry first.
-Immutable ==
-    [][\A e \in Entries : Visible(e) /\ Visible(e)'
-                          => /\ ent'[e].tok = ent[e].tok
-                             /\ ent'[e].bytes = ent[e].bytes
-                             /\ ent'[e].draft = ent[e].draft]_vars
+ImmutableStep ==
+    \A e \in Entries : Visible(e) /\ Visible(e)'
+                       => /\ ent'[e].tok = ent[e].tok
+                          /\ ent'[e].bytes = ent[e].bytes
+                          /\ ent'[e].draft = ent[e].draft
+
+Immutable == [][ImmutableStep]_vars
 
 \* 20.6.1: "Protect it while restoring".  A pinned entry is published and
 \* is not being rebuilt.
@@ -471,12 +492,14 @@ PinnedStable ==
 \* entry that has active restores.  It also says a reader never becomes a
 \* writer of the entry it restores from: 20.6.1, "Readers restore into
 \* independent working state."
-PinnedUnchanged ==
-    [][\A e \in Entries : ent[e].pins > 0
-                          => /\ ent'[e].tok = ent[e].tok
-                             /\ ent'[e].bytes = ent[e].bytes
-                             /\ ent'[e].draft = ent[e].draft
-                             /\ ~ent'[e].building]_vars
+PinnedUnchangedStep ==
+    \A e \in Entries : ent[e].pins > 0
+                       => /\ ent'[e].tok = ent[e].tok
+                          /\ ent'[e].bytes = ent[e].bytes
+                          /\ ent'[e].draft = ent[e].draft
+                          /\ ~ent'[e].building
+
+PinnedUnchanged == [][PinnedUnchangedStep]_vars
 
 \* 20.6.1: "Concurrent readers can seed separate working sessions from the
 \* same source."  A pin is a count, not ownership: activeRestores is

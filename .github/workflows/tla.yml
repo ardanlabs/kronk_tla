@@ -15,23 +15,17 @@ concurrency:
 permissions:
   contents: read
 
-# Model-checks every spec with TLC. A spec is a hand-written model of Kronk's
+# TLC and Apalache run independently. A spec is a hand-written model of Kronk's
 # Go code, so this proves the design in the spec, not the code.
 #
-# The job needs only Java, which ubuntu-latest ships, and it downloads one
-# checksum-pinned jar. It reads no secrets, so fork PRs can run it as-is.
-#
-# One job per spec directory, so the runs are parallel and a failure names the
-# spec. Add a new directory to the matrix and to RUNS in check.sh.
-#
-# A failure on main opens an issue here, labelled tla-failure, or updates the
-# one already open; the next passing run on main closes it. See report.sh.
+# Keep the existing TLC issue report separate. A failed induction step can
+# mean the proof needs a stronger invariant, even if the model is correct.
 jobs:
   check:
     name: Model check (${{ matrix.spec }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
+    strategy: &models
       fail-fast: false
       matrix:
         spec:
@@ -57,6 +51,22 @@ jobs:
       - name: Known rules still fail
         if: "!cancelled() && matrix.spec != 'imc' && matrix.spec != 'media'"
         run: bash check.sh --known "${{ matrix.spec }}"
+
+  apalache:
+    name: Apalache (${{ matrix.spec }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy: *models
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Check safety
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash apalache.sh "${{ matrix.spec }}"
 
   report:
     name: Report to an issue

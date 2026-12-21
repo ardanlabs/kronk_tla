@@ -60,13 +60,21 @@
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Str);
     Inits,          \* concurrent callers of bucky.Init
+    \* @type: Set(Str);
     Requests,       \* concurrent callers of one handle
+    \* @type: Set(Str);
     States,         \* the whisper states of the handle; Config.NSeqMax of them
+    \* @type: Str;
     NoState,        \* not a state
+    \* @type: Int;
     QueueDepth,     \* Config.QueueDepth
+    \* @type: Bool;
     StartCanPanic,  \* TRUE: a StreamOption may panic inside Model.NewStream
+    \* @type: Bool;
     OwnersClose,    \* TRUE: whoever opened a stream is certain to call Close
+    \* @type: Bool;
     UnloadTimesOut  \* TRUE: the context given to Unload is certain to end
 
 ASSUME /\ QueueDepth \in Nat
@@ -80,25 +88,45 @@ ASSUME /\ QueueDepth \in Nat
 Capacity == Cardinality(States) + QueueDepth
 
 VARIABLES
+    \* @type: Bool;
     initLock,   \* initMu is held by an Init
+    \* @type: Str -> Str;
     ipc,        \* ipc[i]: where Init caller i is
+    \* @type: Bool;
     libLoaded,  \* whisper.Load has succeeded (backend.NativeInit.WhisperLoaded)
+    \* @type: Bool;
     initDone,   \* initDone
+    \* @type: Str;
     npc,        \* where the caller of New is
+    \* @type: Str;
     nres,       \* what the last New returned
+    \* @type: Str;
     hstate,     \* "none": no handle; "ready": New returned it; "freed": Model.Unload ran
+    \* @type: Int;
     permits,    \* len(b.admissionCh)
+    \* @type: Int;
     active,     \* Bucky.activeStreams
+    \* @type: Set(Str);
     avail,      \* the states in statePool.avail
+    \* @type: Bool;
     flag,       \* Bucky.shutdownFlag
+    \* @type: Str;
     upc,        \* where Unload is
+    \* @type: Bool;
     expired,    \* the context given to Unload is done
+    \* @type: Str;
     ures,       \* what the last Unload returned
+    \* @type: Str -> Str;
     pc,         \* pc[r]: where request r is
+    \* @type: Str -> Str;
     shape,      \* shape[r]: "sync", "multi" or "stream"
+    \* @type: Str -> Str;
     st,         \* st[r]: the state request r holds, or NoState
+    \* @type: Str -> Bool;
     cancelled,  \* cancelled[r]: the request's context is done
+    \* @type: Str -> Bool;
     gone,       \* gone[r]: the consumer has stopped reading the stream's events
+    \* @type: Str -> Bool;
     closed      \* closed[r]: Stream.Close has been called (closeC is closed)
 
 vars == <<initLock, ipc, libLoaded, initDone, npc, nres, hstate, permits,

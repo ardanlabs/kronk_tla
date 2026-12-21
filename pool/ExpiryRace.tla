@@ -5,11 +5,19 @@
 \* One node, no writes, shutdown or removal before the read's deadline CAS.
 EXTENDS MCPoolEngine
 
-CONSTANTS Reader, Caller, K
+CONSTANTS
+    \* @type: Str;
+    Reader,
+    \* @type: Str;
+    Caller,
+    \* @type: Str;
+    K
 ASSUME /\ Clients = {Reader, Caller} /\ Reader # Caller
        /\ Keys = {K}
 
-VARIABLE phase
+VARIABLE
+    \* @type: Str;
+    phase
 
 Initial == Init /\ phase = "load"
 

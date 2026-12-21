@@ -79,13 +79,21 @@
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Str);
     Jobs,            \* media requests submitted to one engine
+    \* @type: Int;
     NSlots,          \* len(batchEngine.slots)
+    \* @type: Int;
     MaxCancels,      \* how many clients may cancel in one run
+    \* @type: Bool;
     CtxInitCanFail,  \* TRUE: mtmd.InitFromFile in startSlot may fail
+    \* @type: Bool;
     PrepareCanFail,  \* TRUE: newMediaBitmap or tokenizeMedia may fail
+    \* @type: Bool;
     StartCanFail,    \* TRUE: continueStartSlot may fail, before or after the hand-over
+    \* @type: Bool;
     DecodeCanFail,   \* TRUE: the decode in processBatch may fail
+    \* @type: Str;
     NoJob
 
 ASSUME /\ NSlots \in Nat \ {0}
@@ -97,33 +105,57 @@ ASSUME /\ NSlots \in Nat \ {0}
        /\ NoJob \notin Jobs
 
 VARIABLES
+    \* @type: Str -> Str;
     jpc,          \* jpc[j]: where job j is
+    \* @type: Str -> Bool;
     cancelled,    \* cancelled[j]: the client's context is done
+    \* @type: Str -> Str;
     res,          \* res[j]: how the job ended
+    \* @type: Str -> Int;
     gen,          \* gen[j]: generation rounds j has taken
+    \* @type: Str -> Str;
     wpc,          \* wpc[j]: where j's worker is
+    \* @type: Str -> Bool;
     werr,         \* werr[j]: setup.err is set
+    \* @type: Str -> Bool;
     setupCancel,  \* setupCancel[j]: setup.cancel has been called
+    \* @type: Str -> Set(Str);
     allocated,    \* allocated[j]: every resource ever created for j
+    \* @type: Str -> (Str -> Set(Str));
     held,         \* held[j][r]: private to the IMC worker, in setup or in the slot
+    \* @type: Str -> (Str -> Int);
     localFree,    \* localFree[j][r]: frees by the IMC worker on error
+    \* @type: Str -> (Str -> Int);
     nfree,        \* nfree[j][r]: frees by the engine (setup or slot)
+    \* @type: Str -> Str;
     ctxSt,        \* ctxSt[j]: j's per-request mtmd context
+    \* @type: Str -> Int;
     ctxFree,      \* ctxFree[j]: how often it was freed
+    \* @type: Int -> Str;
     sjob,         \* sjob[k]: the job of slot k (active iff not NoJob)
+    \* @type: Int -> Str;
     ms,           \* ms[k]: slots[k].mediaSetup: "nil", "unready", "ready"
+    \* @type: Seq(Str);
     queue,        \* batchEngine.requestQ
+    \* @type: Seq(Str);
     pending,      \* batchEngine.pendingJobs
+    \* @type: Bool;
     wakeTok,      \* a value is in wakeCh (capacity one)
+    \* @type: Bool;
     shut,         \* shutdownCh is closed
+    \* @type: Str;
     epc,          \* where processLoop is; "exited" also means loopDone is closed
+    \* @type: Int;
     cur,          \* the slot a finishSlot-on-every-slot pass is at
+    \* @type: Str;
     mode,         \* that pass: after a failed decode, or drainSlots
+    \* @type: Bool;
     modelFreed    \* Model.Unload has freed the model and projector
 
 jobVars  == <<jpc, cancelled, res, gen>>
 workVars == <<wpc, werr, setupCancel>>
 resVars  == <<allocated, held, localFree, nfree, ctxSt, ctxFree>>
+\* @type: <<Int -> Str, Int -> Str>>;
 slotVars == <<sjob, ms>>
 engVars  == <<queue, pending, wakeTok, shut, epc, cur, mode, modelFreed>>
 
@@ -135,9 +167,8 @@ Slots == 1..NSlots
 Kinds == {"bitmap", "chunks"}
 Resources == Kinds \cup {"context"}
 
-Range(s) == {s[i] : i \in 1..Len(s)}
-
-Min(S) == CHOOSE x \in S : \A y \in S : x <= y
+\* @type: (Seq(Str)) => Set(Str);
+Range(s) == {s[i] : i \in DOMAIN s}
 
 \* setup.done is closed.
 Done(j) == wpc[j] \in {"wake", "exited"}
@@ -148,7 +179,8 @@ Touching(j) == wpc[j] \in {"bitmap", "tokenize", "cleanup", "close"}
 \* The context the worker sees: derived from the job's.
 CtxDone(j) == cancelled[j] \/ setupCancel[j]
 
-TypeOK ==
+\* Apalache checks a finite set of queues instead of the infinite Seq.
+StateTypes ==
     /\ jpc \in [Jobs -> {"idle", "queued", "pending", "slot", "done"}]
     /\ cancelled \in [Jobs -> BOOLEAN]
     /\ res \in [Jobs -> {"none", "ok", "err", "cancel", "shutdown"}]
@@ -164,8 +196,6 @@ TypeOK ==
     /\ ctxFree \in [Jobs -> Nat]
     /\ sjob \in [Slots -> Jobs \cup {NoJob}]
     /\ ms \in [Slots -> {"nil", "unready", "ready"}]
-    /\ queue \in Seq(Jobs)
-    /\ pending \in Seq(Jobs)
     /\ wakeTok \in BOOLEAN
     /\ shut \in BOOLEAN
     /\ epc \in {"top", "arm", "idle", "release", "resume", "fill", "decode",
@@ -173,6 +203,8 @@ TypeOK ==
     /\ cur \in Slots
     /\ mode \in {"decode", "drain"}
     /\ modelFreed \in BOOLEAN
+
+TypeOK == StateTypes /\ queue \in Seq(Jobs) /\ pending \in Seq(Jobs)
 
 Init ==
     /\ jpc = [j \in Jobs |-> "idle"]
@@ -206,6 +238,7 @@ Init ==
 (* slot's context), the result, and the slot is free again.  h is what is  *)
 (* held after any hand-over in the same step.  The caller sets sjob, ms.   *)
 
+\* @type: (Set(Int), Int -> Str, Str -> (Str -> Set(Str))) => Bool;
 ReleaseSlots(F, why, h) ==
     LET JF == {sjob[k] : k \in F}
         Of(j) == CHOOSE k \in F : sjob[k] = j
@@ -224,6 +257,7 @@ ReleaseSlots(F, why, h) ==
 \* startSlotMedia: s.bitmaps, setup.bitmaps = setup.bitmaps, nil, and the
 \* same for the chunks (or setup.media for an IMC media build), for the
 \* jobs in J.
+\* @type: (Str -> (Str -> Set(Str)), Set(Str)) => (Str -> (Str -> Set(Str)));
 HandOver(h, J) ==
     [j \in Jobs |-> IF j \in J
                     THEN [r \in Kinds |-> IF "setup" \in h[j][r]
@@ -421,15 +455,14 @@ ResumeMediaSetup ==
         /\ UNCHANGED <<cancelled, gen, wpc, werr, queue, pending, wakeTok, shut,
                        cur, mode, modelFreed>>
 
-RECURSIVE Assign(_, _, _, _)
-\* fillSlots, the assign loop: a cancelled job is failed, a job gets the
-\* lowest free slot, and once no slot is free the rest wait.
-Assign(p, free, rem, m) ==
-    IF p = <<>> THEN [rem |-> rem, m |-> m]
-    ELSE LET j == Head(p)
-         IN  IF cancelled[j] THEN Assign(Tail(p), free, rem, m)
-             ELSE IF free = {} THEN Assign(Tail(p), free, Append(rem, j), m)
-             ELSE Assign(Tail(p), free \ {Min(free)}, rem, m \cup {<<j, Min(free)>>})
+\* fillSlots, the assign loop: match the nth non-cancelled job to the
+\* nth free slot in slot order. The remaining jobs wait in FIFO order.
+Assign(p, free) ==
+    LET live == SelectSeq(p, LAMBDA j : ~cancelled[j])
+        rank(k) == Cardinality({s \in free : s <= k})
+        used == {k \in free : rank(k) <= Len(live)}
+    IN  [rem |-> SubSeq(live, Cardinality(used) + 1, Len(live)),
+         m   |-> {<<live[rank(k)], k>> : k \in used}]
 
 \* processBatch, admitBatch: fillSlots.  Every job on requestQ moves to
 \* pendingJobs; then startSlot for each job that gets a slot: the
@@ -437,7 +470,7 @@ Assign(p, free, rem, m) ==
 \* has nothing to free but the slot), then queueMediaSetup starts the worker.
 FillSlots ==
     LET P  == pending \o queue
-        R  == Assign(P, {k \in Slots : sjob[k] = NoJob}, <<>>, {})
+        R  == Assign(P, {k \in Slots : sjob[k] = NoJob})
         AJ == {a[1] : a \in R.m}
         CJ == {j \in Range(P) : cancelled[j]}
     IN  /\ epc = "fill"

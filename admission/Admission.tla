@@ -41,11 +41,17 @@
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Str);
     Requests,        \* concurrent callers of one handle
+    \* @type: Int;
     Capacity,        \* cap(krn.admissionCh)
+    \* @type: Bool;
     AbandonCancels,  \* TRUE: a consumer that stops reading also cancels its context
+    \* @type: Bool;
     StartCanPanic,   \* TRUE: the call that starts a stream may panic on the caller's goroutine
+    \* @type: Bool;
     ProcessCanPanic, \* TRUE: the forwarding goroutine may panic (streamProcessor.Process)
+    \* @type: Bool;
     UnloadTimesOut   \* TRUE: the context given to Unload is certain to end
 
 ASSUME /\ Capacity \in Nat \ {0}
@@ -55,18 +61,31 @@ ASSUME /\ Capacity \in Nat \ {0}
        /\ UnloadTimesOut \in BOOLEAN
 
 VARIABLES
+    \* @type: Int;
     permits,    \* len(krn.admissionCh)
+    \* @type: Int;
     active,     \* Kronk.activeStreams
+    \* @type: Int;
     mActive,    \* Model.activeStreams
+    \* @type: Bool;
     flag,       \* Kronk.shutdownFlag
+    \* @type: Bool;
     freed,      \* Model.Unload has freed the native context
+    \* @type: Str;
     upc,        \* where Unload is
+    \* @type: Bool;
     expired,    \* the context given to Unload is done
+    \* @type: Str;
     ures,       \* what the last Unload returned
+    \* @type: Str -> Str;
     pc,         \* pc[r]: where request r is
+    \* @type: Str -> Str;
     shape,      \* shape[r]: "sync" or "stream"
+    \* @type: Str -> Bool;
     cancelled,  \* cancelled[r]: the request's context is done
+    \* @type: Str -> Bool;
     gone,       \* gone[r]: the consumer has stopped reading the stream
+    \* @type: Str -> Bool;
     mstream     \* mstream[r]: the model runs a stream for r (counted in mActive)
 
 vars == <<permits, active, mActive, flag, freed, upc, expired, ures,

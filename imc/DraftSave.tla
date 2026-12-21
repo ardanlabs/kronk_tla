@@ -11,15 +11,23 @@
 (* not a store import, adoption of the wrong draft or generated output.   *)
 EXTENDS IMCPublication
 
-CONSTANTS J, S
+CONSTANTS
+    \* @type: Str;
+    J,
+    \* @type: Str;
+    S
 
 ASSUME /\ Jobs = {J} /\ Sessions = {S} /\ MaxKeys = 1
        /\ Persistence = {TRUE} /\ ~RollbackPoints
 
 VARIABLES
+    \* @type: Int;
     live,       \* slot's accepted draft prefix at restore/preparation
+    \* @type: Int;
     draft,      \* committed session.draftKVState, 0 if Len() = 0
+    \* @type: Int;
     saved,      \* Draft in the stored revision, 0 if omitted
+    \* @type: Bool;
     cancelled   \* request context cancelled during snapshotting
 
 DraftTypeOK ==
