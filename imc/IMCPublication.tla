@@ -67,14 +67,23 @@
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Str);
     Sessions,           \* Model.imcSessions
+    \* @type: Set(Str);
     Jobs,               \* concurrent requests
+    \* @type: Int;
     MaxContent,         \* bound: checkpoint contents created in one run
+    \* @type: Int;
     MaxKeys,            \* bound: conversation keys the store ever holds
+    \* @type: Int;
     MaxRev,             \* bound: highest revision of one conversation
+    \* @type: Set(Bool);
     Persistence,        \* modes to check: FALSE is RAM only, TRUE has a store
+    \* @type: Bool;
     RollbackPoints,     \* TRUE: the architecture keeps rollback points
+    \* @type: Str;
     NoSession,
+    \* @type: Str;
     NoJob
 
 ASSUME /\ MaxContent \in Nat \ {0}
@@ -86,12 +95,23 @@ ASSUME /\ MaxContent \in Nat \ {0}
        /\ NoJob \notin Jobs
 
 VARIABLES
+    (* @typeAlias: session = {meta: Int, dig: Int, bytes: Int, reserved: Bool,
+                             replacing: Bool, restoring: Bool, key: Int, rev: Int,
+                             conflict: Bool, rbpos: Bool, rb: Str}; *)
+    \* @type: Str -> $session;
     ses,      \* ses[s]: one imcSession; cacheMu guards all but bytes
+    (* @type: Str -> {pc: Str, kind: Str, sess: Str, held: Bool, exp: Int,
+                     bor: Int, ik: Int, irev: Int, rbst: Bool}; *)
     job,      \* job[j]: one request, from planning to finishSlot
+    \* @type: Int -> {rev: Int, cont: Int};
     store,    \* store[k]: the latest saved revision of conversation key k
+    \* @type: Int;
     keys,     \* conversation keys handed out so far
+    \* @type: Int;
     next,     \* the last content number handed out
+    \* @type: Str;
     loop,     \* the job whose synchronous section the batch loop is in
+    \* @type: Bool;
     storage   \* Model.imcStorageEnabled(); fixed for a run
 
 vars == <<ses, job, store, keys, next, loop, storage>>
@@ -184,6 +204,7 @@ LoopMatch(s) ==
 
 \* imcRebuildSession: an empty session that is neither reserved nor being
 \* restored from, else any such session (the least recently used).
+\* @type: (Str -> $session) => Set(Str);
 Victims(S) ==
     LET free  == {s \in Sessions : ~S[s].reserved /\ ~S[s].restoring}
         empty == {s \in free : S[s].meta = 0}

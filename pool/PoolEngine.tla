@@ -18,15 +18,22 @@
 (*                                                                         *)
 (* Run:  the command is at the top of PoolEngine.cfg and PoolEngineLive.cfg *)
 (***************************************************************************)
-EXTENDS Integers, FiniteSets
+EXTENDS Integers, FiniteSets, Bags
 
 CONSTANTS
+    \* @type: Set(Str);
     Keys,                \* model keys
+    \* @type: Set(Str);
     Clients,             \* concurrent callers of Acquire
+    \* @type: Int;
     MaxItems,            \* Config.MaxItems
+    \* @type: Int;
     Budget,              \* the resource manager's memory budget
+    \* @type: Str -> Int;
     Size,                \* Size[k]: planned footprint of key k
+    \* @type: Bool;
     NativeUnloadCanFail, \* TRUE: model.Unload may fail after the handle is marked unloaded
+    \* @type: Str;
     NoClient
 
 ASSUME /\ MaxItems \in Nat \ {0}
@@ -36,26 +43,44 @@ ASSUME /\ MaxItems \in Nat \ {0}
        /\ NoClient \notin Clients
 
 VARIABLES
+    \* @type: Set(Str);
     cache,     \* keys the cache returns on lookup
+    \* @type: Str -> Int;
     live,      \* live[k]: native handles that exist for k and are not unloaded
+    \* @type: Set(Str);
     zombie,    \* keys whose handle is marked unloaded but whose native unload failed
+    \* @type: Set(Str);
     tickets,   \* keys that have an entry in Pool.tickets
+    \* @type: Set(Str);
     reserved,  \* the resource manager's reservations
+    \* @type: Int;
     items,     \* Pool.itemsInPool
+    \* @type: Str -> Int;
     active,    \* active[k]: ActiveStreams of the handle for k
+    \* @type: Str -> Str;
     evState,   \* evState[k]: progress of the eviction callback for k
+    \* @type: Str -> Bool;
     evErr,     \* Pool.evictionErrs
+    \* @type: Str -> Str;
     pc,        \* pc[c]: where client c is
+    \* @type: Str -> Str;
     key,       \* key[c]: the key client c asked for
+    \* @type: Str -> Str;
     victim,    \* victim[c]: the entry client c is waiting to see evicted
+    \* @type: Str -> Str;
     watch,     \* watch[c]: the poolTicket c took a snapshot of.  "none": there
                \* was no ticket; "open": its done channel is open; "released":
                \* closed by releaseTicket; "failed": closed with an error by
                \* restoreAfterFailedEviction, which gives the key a new ticket
+    \* @type: Str -> Bool;
     stale,     \* stale[c]: c holds a handle that has since been unloaded
+    \* @type: Str -> Str;
     lastErr,   \* lastErr[c]: why c's last request failed
+    \* @type: Str -> Str;
     leader,    \* leader[k]: the client running the shared load for k
+    \* @type: Bool;
     shut,      \* Pool.shuttingDown
+    \* @type: Str;
     spc        \* where Shutdown is
 
 vars == <<cache, live, zombie, tickets, reserved, items, active, evState,
@@ -63,11 +88,8 @@ vars == <<cache, live, zombie, tickets, reserved, items, active, evState,
 
 poolVars == <<cache, live, zombie, tickets, reserved, items, evState, evErr>>
 
-RECURSIVE Sum(_)
-Sum(S) == IF S = {} THEN 0
-          ELSE LET k == CHOOSE x \in S : TRUE IN Size[k] + Sum(S \ {k})
-
-Used == Sum(reserved)
+\* Count Size[k] units for each reserved key, including unpublished loads.
+Used == BagCardinality([k \in reserved |-> Size[k]])
 
 \* Clients inside the shared load function (Pool.loads counts them).
 InFlight == {c \in Clients : pc[c] \in {"snap", "look", "prewait", "reserve", "evinv",

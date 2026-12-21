@@ -83,19 +83,31 @@
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Int);
     Requests,          \* concurrent callers of Embeddings or Rerank
+    \* @type: Int;
     MaxItems,          \* a request has 1..MaxItems inputs
+    \* @type: Int;
     MaxSeq,            \* batchSeqEngine.maxSeq: sequences in one decode
+    \* @type: Int;
     QueueDepth,        \* cap(batchSeqEngine.requestQ)
+    \* @type: Set(Int);
     Contexts,          \* the contexts of the fallback pool
+    \* @type: Set(Str);
     Runtimes,          \* which runtimes to check: "batchseq", "pool"
+    \* @type: Set(Str);
     DecodeFailures,    \* how a decode may fail: "fatal", "retryable", or not at all
+    \* @type: Bool;
     TokenLimitSplits,  \* TRUE: an input after the first may not fit the token limit
+    \* @type: Int;
     MaxCancels,        \* how many callers' contexts may end in one run
+    \* @type: Bool;
     UnloadCanTimeOut,  \* TRUE: the context given to Model.Unload may end while it
                        \* waits.  Always possible in Go: Unload gives a context with
                        \* no deadline one of 5 seconds.
+    \* @type: Int;
     NoCtx,
+    \* @type: <<Int, Int>>;
     NoRow
 
 ASSUME /\ MaxItems \in Nat \ {0}
@@ -113,34 +125,61 @@ ASSUME /\ MaxItems \in Nat \ {0}
        /\ NoCtx \notin Contexts
 
 VARIABLES
+    \* @type: Str;
     runtime,     \* which runtime Model init chose (m.batchSeq or m.pool)
+    \* @type: Int -> Int;
     len,         \* len[r]: number of inputs of request r
+    \* @type: Int -> Str;
     pc,          \* pc[r]: where request r is
+    \* @type: Int -> Bool;
     cancelled,   \* cancelled[r]: r's context is done
+    \* @type: Int -> Str;
     outcome,     \* outcome[r]: what r's call returned
+    \* @type: Int -> (Int -> <<Int, Int>>);
     rows,        \* rows[r]: the rows r's call returned
+    \* @type: Int;
     streams,     \* Model.activeStreams
+    \* @type: Bool;
     unloaded,    \* Model.unloaded
+    \* @type: Str;
     upc,         \* where Model.Unload is
+    \* @type: Bool;
     batchFreed,  \* batchSeqEngine.batchFreed
+    \* @type: Bool;
     ctxFreed,    \* the native context (or every pool context) is freed
     \* The sequence-batch engine.
+    \* @type: Bool;
     stopped,     \* batchSeqEngine.stopped
+    \* @type: Bool;
     accepting,   \* batchSeqEngine.accepting; admissionCh is closed when FALSE
+    \* @type: Bool;
     shutClosed,  \* shutdownCh is closed
+    \* @type: Str;
     engErr,      \* batchSeqEngine.err
+    \* @type: Int;
     submitters,  \* batchSeqEngine.submitWG
+    \* @type: Seq(Int);
     queue,       \* batchSeqEngine.requestQ
+    \* @type: Str;
     epc,         \* where processLoop is; "exited" also means doneCh is closed
+    \* @type: Seq(Int);
     active,      \* processLoop's active jobs, in scheduling order
+    \* @type: Seq(<<Int, Int>>);
     entries,     \* schedule.entries: entry i is staged on sequence i
+    \* @type: Str;
     termErr,     \* the error processLoop passes to terminate
+    \* @type: Int -> Int;
     next,        \* next[r]: job.next (in the pool, the input being worked on)
+    \* @type: Int -> (Int -> <<Int, Int>>);
     outs,        \* outs[r]: job.outputs (in the pool, the rows built so far)
+    \* @type: Int -> Str;
     res,         \* res[r]: what job.complete put into resultCh
     \* The context pool.
+    \* @type: Set(Int);
     avail,       \* contextPool.avail
+    \* @type: Int -> Int;
     held,        \* held[r]: the context r acquired
+    \* @type: Int -> <<Int, Int>>;
     kv           \* kv[c]: the input last decoded on context c
 
 cfgVars    == <<runtime, len>>
@@ -156,7 +195,8 @@ vars == <<cfgVars, callVars, streams, unloadVars, admVars, submitters, queue,
 
 Inputs == Requests \X (1..MaxItems)
 
-Range(s) == {s[i] : i \in 1..Len(s)}
+\* @type: (Seq(a)) => Set(a);
+Range(s) == {s[i] : i \in DOMAIN s}
 
 \* The requests that have an input in the current schedule
 \* (batchSeqScheduleJobs).
@@ -179,6 +219,7 @@ NoResults == [r \in Requests |-> "none"]
 
 \* job.complete for every request r with want[r] # "none".  sync.Once: only
 \* the first completion of a job has any effect.
+\* @type: (Int -> Str) => Bool;
 Complete(want) ==
     res' = [r \in Requests |-> IF res[r] = "none" THEN want[r] ELSE res[r]]
 
@@ -186,7 +227,6 @@ All(S, result) == [r \in Requests |-> IF r \in S THEN result ELSE "none"]
 
 NotCancelled(r) == ~cancelled[r]
 
-RECURSIVE Plans(_, _, _, _, _)
 \* scheduleBatchSeq: every schedule it can build from the jobs in pending.
 \* It visits the jobs in turn and takes the next input of each.  A job with
 \* inputs left goes to the back of the line; a job with none leaves it.  The
@@ -199,7 +239,11 @@ RECURSIVE Plans(_, _, _, _, _)
 \* also ends when every job left has been deferred in a row.  The first
 \* input always fits: one that does not fit an empty batch is rejected,
 \* which this model leaves out.
-Plans(pending, nx, ents, deferred, blocked) ==
+\* TLC recurses through Plans; Apalache unrolls the same step (ABatchSeq).
+\* @typeAlias: plans = Set({entries: Seq(<<Int, Int>>), remaining: Seq(Int), next: Int -> Int});
+\* @typeAlias: planner = (Seq(Int), Int -> Int, Seq(<<Int, Int>>), Int, Set(Int)) => $plans;
+\* @type: ($planner, Seq(Int), Int -> Int, Seq(<<Int, Int>>), Int, Set(Int)) => $plans;
+PlanStep(Plans(_, _, _, _, _), pending, nx, ents, deferred, blocked) ==
     IF pending = <<>> \/ Len(ents) = MaxSeq
     THEN {[entries |-> ents, remaining |-> pending, next |-> nx]}
     ELSE LET j    == Head(pending)
@@ -215,7 +259,8 @@ Plans(pending, nx, ents, deferred, blocked) ==
          IN  IF j \in blocked THEN skip
              ELSE take \cup (IF TokenLimitSplits /\ ents # <<>> THEN skip ELSE {})
 
-TypeOK ==
+\* The sequence domains are separate so induction can use finite bounds.
+StateTypes ==
     /\ runtime \in Runtimes
     /\ len \in [Requests -> 1..MaxItems]
     /\ pc \in [Requests -> {"idle", "opAdd", "opChk", "submit", "enqueue",
@@ -235,18 +280,21 @@ TypeOK ==
     /\ shutClosed \in BOOLEAN
     /\ engErr \in {"none", "stopped", "decode"}
     /\ submitters \in Nat
-    /\ queue \in Seq(Requests) /\ Len(queue) <= QueueDepth
     /\ epc \in {"off", "top", "recv", "recvChk", "collect", "schedule", "chk",
                 "eval", "store", "finish", "term", "termWait", "exited"}
-    /\ active \in Seq(Requests)
-    /\ entries \in Seq(Inputs)
     /\ termErr \in {"stopped", "decode"}
     /\ next \in [Requests -> 0..MaxItems]
     /\ outs \in [Requests -> [1..MaxItems -> Inputs \cup {NoRow}]]
     /\ res \in [Requests -> Results \cup {"none"}]
-    /\ avail \subseteq Contexts
+    /\ avail \in SUBSET Contexts
     /\ held \in [Requests -> Contexts \cup {NoCtx}]
     /\ kv \in [Contexts -> Inputs \cup {NoRow}]
+
+TypeOK ==
+    /\ StateTypes
+    /\ queue \in Seq(Requests) /\ Len(queue) <= QueueDepth
+    /\ active \in Seq(Requests)
+    /\ entries \in Seq(Inputs)
 
 Init ==
     /\ runtime \in Runtimes
@@ -510,7 +558,8 @@ Collect ==
 
 \* completeCanceledBatchSeqJobs, then scheduleBatchSeq.  The schedule holds
 \* at most MaxSeq inputs; the token limit may end it sooner.
-Schedule ==
+\* @type: ($planner) => Bool;
+Schedule(Plans(_, _, _, _, _)) ==
     LET alive == SelectSeq(active, NotCancelled)
         gone  == Range(active) \ Range(alive)
     IN  /\ epc = "schedule"
@@ -576,8 +625,8 @@ Evaluate ==
 Store ==
     /\ epc = "store"
     /\ outs' = [r \in Requests |-> [k \in 1..MaxItems |->
-                  IF ~cancelled[r] /\ \E i \in 1..Len(entries) : entries[i] = <<r, k>>
-                  THEN entries[CHOOSE i \in 1..Len(entries) : entries[i] = <<r, k>>]
+                  IF ~cancelled[r] /\ \E i \in DOMAIN entries : entries[i] = <<r, k>>
+                  THEN entries[CHOOSE i \in DOMAIN entries : entries[i] = <<r, k>>]
                   ELSE outs[r][k]]]
     /\ epc' = "finish"
     /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, admVars, submitters,
@@ -707,29 +756,18 @@ CallStep(r) ==
     \/ EnqueueDone(r) \/ Wait(r) \/ Acquire(r) \/ PoolDecode(r) \/ PoolRead(r)
     \/ Release(r) \/ End(r)
 
-EngineStep ==
-    \/ LoopTop \/ Receive \/ ReceiveCheck \/ Collect \/ Schedule
+EngineStep(Plans(_, _, _, _, _)) ==
+    \/ LoopTop \/ Receive \/ ReceiveCheck \/ Collect \/ Schedule(Plans)
     \/ PreDecodeCheck \/ Evaluate \/ Store \/ Finish \/ Terminate \/ Exit
 
 UnloadStep ==
     \/ StopFlag \/ StopCloseAdmission \/ StopCloseShutdown \/ StopWait
     \/ StreamsDrained \/ UnloadFree
 
-Next ==
+NextWith(Plans(_, _, _, _, _)) ==
     \/ \E r \in Requests : Start(r) \/ CallStep(r) \/ Cancel(r)
-    \/ EngineStep
+    \/ EngineStep(Plans)
     \/ UnloadMark \/ UnloadStep \/ UnloadTimeout
-
-\* Code that has started keeps running.  New requests, cancellation, the
-\* start of an unload and its timeout are up to the environment and may
-\* never happen.
-Fairness ==
-    /\ \A r \in Requests : WF_vars(CallStep(r))
-    \* This includes the native decode: a decode that has started returns.
-    /\ WF_vars(EngineStep)
-    /\ WF_vars(UnloadStep)
-
-Spec == Init /\ [][Next]_vars /\ Fairness
 
 -----------------------------------------------------------------------------
 (* Safety.  Each of these must hold in every reachable state. *)
@@ -752,7 +790,7 @@ SeqWithinCapacity == Len(entries) <= MaxSeq
 \* Same sentence: no input sits on two sequences of one decode, so no two
 \* sequences produce a row for the same place.
 OneSequencePerInput ==
-    \A i, j \in 1..Len(entries) : i # j => entries[i] # entries[j]
+    \A i, j \in DOMAIN entries : i # j => entries[i] # entries[j]
 
 \* 20.5.4: "Preserve the mapping ... from every output row to its job."
 \* A row is only ever stored at the request and index it was computed for,

@@ -84,18 +84,31 @@
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Str);
     Keys,             \* model keys
+    \* @type: Set(Str);
     Clients,          \* callers of Acquire that then run one request
+    \* @type: Str;
     NoKey,
+    \* @type: Int;
     MaxItems,         \* Config.MaxItems
+    \* @type: Int;
     Budget,           \* the resource manager's budget; every model costs 1
+    \* @type: Int;
     Capacity,         \* cap(krn.admissionCh)
+    \* @type: Int;
     MaxLoads,         \* native handles created in one behaviour
+    \* @type: Int;
     MaxAttempts,      \* maxAttempts in reserveWithEviction (64 in the code)
+    \* @type: Bool;
     UnloadDeadline,   \* TRUE: the 5 s context of an eviction's Unload can end first
+    \* @type: Bool;
     ValidateCanFail,  \* TRUE: Validate can reject a loaded handle
+    \* @type: Bool;
     Timeouts,         \* TRUE: the admission timeout and evictOneIdle's 60 s wait can fire
+    \* @type: Bool;
     CanCancel,        \* TRUE: a request's context can end while it waits for a permit or streams
+    \* @type: Bool;
     AcquireCanCancel  \* TRUE: a caller's context can end while it waits for a shared load
 
 ASSUME /\ MaxItems \in Nat \ {0}
@@ -115,41 +128,67 @@ NoH == 0
 
 VARIABLES
     \* The pool engine.
+    \* @type: Str -> Int;
     cache,      \* cache[k]: the handle the cache returns for k, or NoH
+    \* @type: Set(Str);
     reserved,   \* keys with a resman reservation
+    \* @type: Set(Str);
     tickets,    \* keys in Pool.tickets
+    \* @type: Int;
     items,      \* Pool.itemsInPool
+    \* @type: Str -> Bool;
     evErr,      \* evErr[k]: Pool.evictionErrs has an entry for k
+    \* @type: Bool;
     shut,       \* Pool.shuttingDown
+    \* @type: Str;
     spc,        \* where Shutdown is
+    \* @type: Str -> Str;
     lpc,        \* lpc[k]: where the shared load of k is (singleflight)
+    \* @type: Str -> Str;
     victim,     \* victim[k]: the entry the load of k waits to see evicted
+    \* @type: Str -> Int;
     tries,      \* tries[k]: evictions the load of k has waited for
+    \* @type: Str -> Str;
     lwatch,     \* lwatch[k]: the poolTicket the load of k waits on.  "none";
                 \* "open": its done channel is open; "released": closed by
                 \* releaseTicket; "failed": closed with an error by
                 \* restoreAfterFailedEviction
+    \* @type: Int;
     nextH,      \* the number the next loaded handle gets
     \* One handle (Kronk, Model and its batch engine).
+    \* @type: Int -> Str;
     hkey,       \* hkey[h]: the key h was loaded for
+    \* @type: Int -> Str;
     hst,        \* hst[h]: "none", "live", "marked" or "freed"
+    \* @type: Int -> Str;
     evc,        \* evc[h]: where the eviction callback for h is
     \* One client.
+    \* @type: Str -> Str;
     pc,         \* pc[c]: where client c is
+    \* @type: Str -> Str;
     key,        \* key[c]: the key c asked for
+    \* @type: Str -> Int;
     hh,         \* hh[c]: the handle c holds
+    \* @type: Str -> Str;
     shape,      \* shape[c]: "sync" or "stream"
+    \* @type: Str -> Bool;
     cancelled,  \* cancelled[c]: c's context is done
+    \* @type: Str -> Bool;
     mstream,    \* mstream[c]: the model runs a stream for c (Model.activeStreams)
+    \* @type: Str -> Bool;
     mterm,      \* mterm[c]: the model's stream for c ended with a terminal response
     \* History, for the rules.
+    \* @type: Bool;
     silent,     \* a stream that was not cancelled closed without a terminal response
+    \* @type: Bool;
     dup         \* a shared load failed with resman.ErrDuplicateKey
 
 poolVars   == <<cache, reserved, tickets, items, evErr, shut, spc>>
 loadVars   == <<lpc, victim, tries, lwatch, nextH>>
+\* @type: <<Int -> Str, Int -> Str, Int -> Str>>;
 handleVars == <<hkey, hst, evc>>
 clientVars == <<pc, key, hh, shape, cancelled, mstream, mterm>>
+\* @type: <<Bool, Bool>>;
 histVars   == <<silent, dup>>
 
 vars == <<poolVars, loadVars, handleVars, clientVars, histVars>>

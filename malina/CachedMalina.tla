@@ -8,7 +8,9 @@
 EXTENDS Malina
 
 VARIABLES
+    \* @type: Bool;
     cached,   \* membership in the engine cache, independent of Malina.closed
+    \* @type: {hit: Bool, ready: Bool};
     lookup    \* result and handle readiness at the same lookup
 
 CacheTypeOK ==

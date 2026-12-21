@@ -73,15 +73,25 @@
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Str);
     Callers,           \* concurrent callers of Model.Speech
+    \* @type: Int;
     NSlots,            \* len(speechEngine.slots): NSeqMax
+    \* @type: Int;
     QueueCap,          \* cap(speechEngine.requestQ)
+    \* @type: Int;
     MaxSteps,          \* extra rounds a job may need before it is done
+    \* @type: Int;
     MaxCancels,        \* how many callers' contexts may end in one run
+    \* @type: Bool;
     StepCanFail,       \* TRUE: a step may end its job with an error
+    \* @type: Bool;
     FatalCanHappen,    \* TRUE: a step may report a fatal error (shutdown)
+    \* @type: Bool;
     ResetCanFail,      \* TRUE: execution.Reset in finish may fail (shutdown)
+    \* @type: Bool;
     UnloadCanTimeOut,  \* TRUE: the context given to Model.Unload may end while it waits
+    \* @type: Str;
     NoJob
 
 ASSUME /\ NSlots \in Nat \ {0}
@@ -95,24 +105,43 @@ ASSUME /\ NSlots \in Nat \ {0}
        /\ NoJob \notin Callers
 
 VARIABLES
+    \* @type: Str -> Str;
     pc,          \* pc[c]: where caller c is
+    \* @type: Str -> Bool;
     cancelled,   \* cancelled[c]: c's context is done
+    \* @type: Str -> Str;
     how,         \* how[c]: why run returned
+    \* @type: Int;
     streams,     \* Model.activeStreams
+    \* @type: Str -> Str;
     claimer,     \* claimer[c]: who won job.claimed: "none", "caller", "loop"
+    \* @type: Str -> Int;
     sends,       \* sends[c]: values sent on c's resultCh
+    \* @type: Str -> Bool;
     started,     \* started[c]: native work for c's job has begun
+    \* @type: Str -> Int;
     steps,       \* steps[c]: rounds c's job has taken
+    \* @type: Bool;
     accepting,   \* speechEngine.accepting; stopCh is closed when FALSE
+    \* @type: Str;
     stopErr,     \* speechEngine.stopErr
+    \* @type: Int;
     submitters,  \* speechEngine.submitWG
+    \* @type: Seq(Str);
     queue,       \* speechEngine.requestQ
+    \* @type: Str;
     epc,         \* where processLoop is; "exited" also means doneCh is closed
+    \* @type: Int;
     cur,         \* the slot processLoop is looking at
+    \* @type: Bool;
     act,         \* processLoop's local active
+    \* @type: Int -> Str;
     slotJob,     \* slotJob[k]: slots[k].job
+    \* @type: Bool;
     unloaded,    \* Model.unloaded
+    \* @type: Str;
     upc,         \* where Model.Unload is
+    \* @type: Bool;
     freed        \* speechEngine.free has run and m.speech is nil
 
 callVars   == <<pc, cancelled, how, streams>>
@@ -125,7 +154,8 @@ vars == <<callVars, jobVars, admVars, loopVars, unloadVars>>
 
 Slots == 1..NSlots
 
-Range(s) == {s[i] : i \in 1..Len(s)}
+\* @type: (Seq(Str)) => Set(Str);
+Range(s) == {s[i] : i \in DOMAIN s}
 
 SlotJobs == {slotJob[k] : k \in Slots} \ {NoJob}
 
@@ -139,7 +169,8 @@ Counted == {"opChk", "ret"} \cup InRun
 \* Where a caller's job may be on the queue or in a slot.
 Enqueued == {"wgOk", "wait", "waitRes"}
 
-TypeOK ==
+\* Apalache checks a finite set of queues instead of the infinite Seq.
+StateTypes ==
     /\ pc \in [Callers -> {"idle", "opAdd", "opChk", "ret", "done"} \cup InRun]
     /\ cancelled \in [Callers -> BOOLEAN]
     /\ how \in [Callers -> {"none", "result", "cancel", "stopped", "unloading"}]
@@ -151,7 +182,6 @@ TypeOK ==
     /\ accepting \in BOOLEAN
     /\ stopErr \in {"none", "stopped", "fatal", "reset"}
     /\ submitters \in Nat
-    /\ queue \in Seq(Callers) /\ Len(queue) <= QueueCap
     /\ epc \in {"top", "visit", "check", "native", "idle", "wg", "exited"}
     /\ cur \in Slots
     /\ act \in BOOLEAN
@@ -159,6 +189,8 @@ TypeOK ==
     /\ unloaded \in BOOLEAN
     /\ upc \in {"idle", "stop", "stopWait", "streams", "free", "failed", "done"}
     /\ freed \in BOOLEAN
+
+TypeOK == StateTypes /\ queue \in Seq(Callers) /\ Len(queue) <= QueueCap
 
 Init ==
     /\ pc = [c \in Callers |-> "idle"]

@@ -5,12 +5,20 @@
 \* and returning it to singleflight. Keep the flight open across that gap.
 EXTENDS MCPoolEngine
 
-CONSTANTS First, Second, K
+CONSTANTS
+    \* @type: Str;
+    First,
+    \* @type: Str;
+    Second,
+    \* @type: Str;
+    K
 ASSUME /\ Clients = {First, Second} /\ First # Second
        /\ Keys = {K}
        /\ ~NativeUnloadCanFail
 
-VARIABLE phase
+VARIABLE
+    \* @type: Str;
+    phase
 
 Initial == Init /\ phase = "cold"
 

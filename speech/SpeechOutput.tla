@@ -5,7 +5,9 @@
 (* unload or reset failure is needed. One slot makes reuse observable.     *)
 EXTENDS Speech
 
-VARIABLE output
+VARIABLE
+    \* @type: Str;
+    output
 Initial == Init /\ output = "none"
 
 ReadError ==

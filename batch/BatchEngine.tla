@@ -82,15 +82,25 @@
 EXTENDS Integers, Sequences, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Str);
     Slots,          \* generation slots (NSeqMax)
+    \* @type: Set(Str);
     Jobs,           \* chat requests
+    \* @type: Str;
     NoJob,
+    \* @type: Int;
     QueueCap,       \* capacity of batchEngine.requestQ
+    \* @type: Int;
     ChanCap,        \* buffer of one response stream (streamChBuffer)
+    \* @type: Int;
     MaxDeltas,      \* most "delta" responses one job produces
+    \* @type: Bool;
     SlotErrors,     \* TRUE: a slot can fail on its own (start, prepare, staging, sampling, MTP)
+    \* @type: Bool;
     DecodeCanFail,  \* TRUE: the shared llama decode can fail
+    \* @type: Set(Str);
     EmptyPrompts,   \* text jobs with a non-nil, zero-length prefillTokens
+    \* @type: Set(Str);
     Stuck           \* jobs whose consumer may stop reading and never cancel
 
 ASSUME /\ QueueCap \in Nat \ {0}
@@ -104,49 +114,84 @@ ASSUME /\ QueueCap \in Nat \ {0}
 
 VARIABLES
     \* One request.
+    \* @type: Str -> Str;
     jpc,          \* jpc[j]: where job j is
+    \* @type: Str -> Bool;
     cancelled,    \* cancelled[j]: job.ctx is done
+    \* @type: Str -> Seq(Str);
     ch,           \* ch[j]: responses buffered in the job's stream (job.ch)
+    \* @type: Str -> Seq(Str);
     pend,         \* pend[j]: job.pending, responses the stream had no room for
+    \* @type: Str -> Int;
     term,         \* term[j]: terminal responses put on the stream so far
+    \* @type: Str -> Bool;
     late,         \* late[j]: a response was put on the stream after a terminal one
+    \* @type: Str -> Int;
     closes,       \* closes[j]: how many times the stream was closed
+    \* @type: Str -> Int;
     delta,        \* delta[j]: "delta" responses produced so far
+    \* @type: Str -> Str;
     resv,         \* resv[j]: the job's IMC session reservation
+    \* @type: Str -> Str;
     result,       \* result[j]: how the engine ended the job
+    \* @type: Int;
     streams,      \* Model.activeStreams
     \* One slot.
+    \* @type: Str -> Str;
     sjob,         \* sjob[s]: slot.job
+    \* @type: Str -> Bool;
     sactive,      \* sactive[s]: slot.active
+    \* @type: Str -> Str;
     sphase,       \* sphase[s]: "prefill" until prefillDone, then "gen"
+    \* @type: Str -> Bool;
     sdeliv,       \* sdeliv[s]: slot.delivery # nil (the slot is parked)
+    \* @type: Str -> Str;
     dfin,         \* dfin[s]: what the parked slot does when delivery ends
+    \* @type: Str -> Bool;
     quar,         \* quar[s]: batchEngine.batchReleased[s]
+    \* @type: Str -> Str;
     resident,     \* resident[s]: the job that left a resident sequence on s
     \* One delivery worker (the goroutine started by parkDelivery).
+    \* @type: Str -> Str;
     worker,       \* worker[s]: "run" until it closes slotDelivery.done
+    \* @type: Str -> Str;
     wjob,         \* wjob[s]: the job whose stream the worker sends on
+    \* @type: Str -> Seq(Str);
     wbuf,         \* wbuf[s]: the responses the worker still has to send
+    \* @type: Str -> Str;
     derr,         \* derr[s]: slotDelivery.err
     \* The engine loop.
+    \* @type: Str;
     epc,          \* where processLoop is
+    \* @type: Set(Str);
     todo,         \* slots the current pass over e.slots has not visited
+    \* @type: Seq(Str);
     requestQ,     \* batchEngine.requestQ
+    \* @type: Seq(Str);
     pendingJobs,  \* batchEngine.pendingJobs
+    \* @type: Seq(Str);
     fillQ,        \* pending jobs the current fillSlots pass has not visited
+    \* @type: Bool;
     assembling,   \* batchEngine.batchAssembling
+    \* @type: Set(<<Str, Str>>);
     rows,         \* <<slot, job>> rows staged in the shared batch
+    \* @type: Bool;
     wake,         \* a token is in batchEngine.wakeCh
     \* stop.
+    \* @type: Bool;
     stopped,      \* batchEngine.stopped
+    \* @type: Bool;
     admClosed,    \* admissionCh is closed
+    \* @type: Bool;
     shutClosed,   \* shutdownCh is closed
+    \* @type: Str;
     spc           \* where stop is
 
 chanVars  == <<ch, pend, term, late>>
 acctVars  == <<jpc, closes, resv, result, streams, delta>>
 slotVars  == <<sjob, sactive, sphase, sdeliv, dfin, quar, resident>>
 workVars  == <<worker, wjob, wbuf, derr>>
+\* @type: <<Seq(Str), Seq(Str), Seq(Str)>>;
 queueVars == <<requestQ, pendingJobs, fillQ>>
 stopVars  == <<stopped, admClosed, shutClosed, spc>>
 
@@ -154,6 +199,7 @@ vars == <<chanVars, acctVars, cancelled, slotVars, workVars, queueVars,
           epc, todo, assembling, rows, wake, stopVars>>
 
 Events == {"delta", "final", "err"}
+\* @type: (Seq(Str)) => Set(Str);
 Range(q) == {q[i] : i \in DOMAIN q}
 
 TypeOK ==
@@ -773,6 +819,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 
 OnSlot(j) == {s \in Slots : sjob[s] = j}
 Waiting == Len(requestQ) + Len(pendingJobs) + Len(fillQ)
+\* @type: (Seq(Str), Str) => Int;
 Count(q, j) == Cardinality({i \in DOMAIN q : q[i] = j})
 
 \* 20.5.4: "A generation slot owns one active job at a time."  A job is on

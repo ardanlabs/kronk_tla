@@ -52,10 +52,15 @@
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
+    \* @type: Set(Str);
     Requests,     \* concurrent callers of one handle
+    \* @type: Set(Str);
     Workers,      \* the worker goroutines, one native context each; Config.Concurrency
+    \* @type: Str;
     NoRequest,    \* not a request
+    \* @type: Int;
     QueueDepth,   \* Config.QueueDepth
+    \* @type: Bool;
     ResetCanFail  \* TRUE: a cancelled run can end without a good reset; see WRunEnd
 
 ASSUME /\ QueueDepth \in Nat
@@ -67,27 +72,48 @@ ASSUME /\ QueueDepth \in Nat
 Capacity == Cardinality(Workers) + QueueDepth
 
 VARIABLES
+    \* @type: Bool;
     closed,     \* Malina.closed; m.stop is closed in the same mutex section
+    \* @type: Bool;
     poisoned,   \* Malina.terminal is ErrPoisoned
+    \* @type: Int;
     admit,      \* len(m.admit)
+    \* @type: Int;
     active,     \* Malina.active
+    \* @type: Str -> Str;
     pc,         \* pc[r]: where request r is
+    \* @type: Str -> Bool;
     cancelled,  \* cancelled[r]: the request's context is done
+    \* @type: Str -> Bool;
     rstart,     \* request.start
+    \* @type: Str -> Bool;
     rstop,      \* request.stop
+    \* @type: Str -> Str;
     slot,       \* the request's done channel (capacity one): "empty" or "full"
+    \* @type: Str -> Str;
     wpc,        \* wpc[w]: where worker w is
+    \* @type: Str -> Str;
     wreq,       \* wreq[w]: the request worker w took from m.jobs
+    \* @type: Str -> Bool;
     bstop,      \* bstop[w]: Model.Stop was called on the worker's context
+    \* @type: Str -> Bool;
     dirty,      \* dirty[w]: a cancelled run left the context without its reset
+    \* @type: Str -> Bool;
     unloaded,   \* unloaded[w]: the worker's native context is freed
+    \* @type: Bool;
     doneClosed, \* m.done is closed
+    \* @type: Str;
     upc,        \* where Unload is
+    \* @type: Bool;
     uexp,       \* the context given to Unload is done
+    \* @type: Str;
     ures,       \* what the last Unload returned
+    \* @type: Bool;
     sawIdle,    \* the pool read ActiveStreams() = 0 and has not called Unload yet
     \* What has gone wrong so far; the rules below say these stay FALSE.
+    \* @type: Bool;
     struck,     \* an Unload that followed an idle read ended admitted work
+    \* @type: Bool;
     resent      \* a second result was sent to one request
 
 vars == <<closed, poisoned, admit, active, pc, cancelled, rstart, rstop, slot,

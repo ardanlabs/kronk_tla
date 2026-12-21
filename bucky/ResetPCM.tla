@@ -5,9 +5,16 @@
 (* resampling, or a pending flush. A frame is two bytes of mono Int16LE.    *)
 EXTENDS BuckyStream, Sequences
 
-VARIABLES phase, carry, frame
+VARIABLES
+    \* @type: Str;
+    phase,
+    \* @type: Seq(Str);
+    carry,
+    \* @type: Seq(Str);
+    frame
 
 \* Distinct byte tags suffice: only their order and origin matter.
+\* @type: Seq(Str);
 Fresh == <<"low", "high">>
 Initial == Init /\ phase = "before" /\ carry = <<>> /\ frame = <<>>
 
