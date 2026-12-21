@@ -29,6 +29,10 @@ guard against that:
 - `kronk.reviewed` holds the Kronk commit every spec was last compared with.
 - `drift.sh` names the specs whose files changed in Kronk since that commit.
 
+**A Kronk fix alone cannot turn a failing model green.** The drift check
+flags the change. Update the model's steps to match the fix, keep the
+correctness rule in place and rerun the same configuration.
+
 The `Kronk drift` workflow runs `drift.sh` on every push to Kronk's `main`
 and fails when a modelled file changed. To clear it, review each named spec
 against the new code, update it where the code changed what it models, and
@@ -120,9 +124,10 @@ what it leaves out. Each action in a spec is one step the Go code takes
 without another goroutine seeing a half-way state, and is named after the Go
 function it stands for.
 
-Not modelled, because there is nothing to interleave: MTP, speculation and
-resident sequences (engine goroutine only), disk storage, library
-initialization and the server's caches (one lock each).
+The IMC models track snapshot identity across cancellation and storage.
+They do not simulate token generation, speculative decoding, native KV
+contents or disk I/O. Library initialization and server caches are outside
+these models.
 
 ## Files in a directory
 
@@ -130,13 +135,14 @@ initialization and the server's caches (one lock each).
 | ----------------- | ------------------------------------------------------------------------- | --------------- |
 | `<Name>.tla`      | The model and its rules.                                                  |                 |
 | `MC<Name>.tla`    | Definitions only the checker needs (symmetry, constant values).           |                 |
-| `<Name>.cfg`      | Safety rules that must hold: "this never happens".                        | must pass       |
+| `<Name>.cfg`      | Safety and focused scenario checks, including progress when specified.    | must pass       |
 | `<Name>Live*.cfg` | Liveness rules that must hold: "this eventually happens". Smaller bounds. | must pass       |
-| `<Name>Known.cfg` | Rules the Go code breaks today, each with the trace that breaks it.       | must still fail |
+| `<Name>Known.cfg` | Historical counterexamples, including documented limits.                  | per-rule trace  |
 
-A `Known.cfg` file is the list of open findings; a spec with none (`imc`,
-`media`) has no such file. Each entry says what it needs and how sure it is.
-An entry marked "by design" records a limit the code accepts on purpose.
+New correctness rules run in normal CI even when they fail. A separate
+config keeps one failure from hiding the other checks in that directory.
+`Known.cfg` preserves older diagnostics. Entries marked "by design" record
+intentional limits. They are not bug reports.
 
 ## Running
 
@@ -144,15 +150,17 @@ Needs Java 11 or later. The script downloads the TLA+ tools jar once, at a
 pinned version, and verifies its checksum.
 
 ```shell
-./check.sh                  # every spec, about 9 minutes on 16 cores
+./check.sh                  # every ordinary config
 ./check.sh pool             # one directory
-./check.sh PoolEngineLive   # one config, by name prefix
-./check.sh --known          # confirm every Known.cfg still fails
-./check.sh --known pool     # print the trace of the first broken pool rule
+./check.sh LateJoin         # one config, by name prefix
+./check.sh --known          # check historical traces individually
+./check.sh --known pool     # print each historical pool trace
 ```
 
-TLC stops at the first rule that fails. To see the trace of another rule in a
-`Known.cfg`, comment out the rules above it.
+TLC stops at the first violation in a run. `--known` runs each enabled
+rule on its own and checks the violation name and TLC exit status. If a
+rule now holds, review it and promote it to an ordinary check. A parse
+error, deadlock or different violation cannot stand in for its trace.
 
 ## Reading a failure
 
@@ -163,14 +171,10 @@ order that breaks the rule.
 
 Then decide which side is wrong:
 
-- **The Go code.** Reproduce it against the real code, then file a Kronk
-  issue with the reproduction. Move the rule to `Known.cfg` with a comment
-  giving the trace and the issue link.
-- **The spec.** It no longer matches the code. Update the action.
-
-When Kronk fixes a known rule, change the spec to match the fixed code and
-move the rule from `<Name>Known.cfg` to `<Name>.cfg`. CI fails if a
-`Known.cfg` stops failing, so this is not forgotten.
+- **The Go code.** Reproduce the schedule against Kronk and file the
+  reproduction there. Keep the failing check in the normal suite.
+- **The spec.** Correct the action or the stated assumption. Check that the
+  model still explores the case the rule is meant to cover.
 
 ## Findings so far
 
@@ -181,9 +185,26 @@ Reproduced against Kronk and filed:
 | An abandoned IMC append left a stale rollback point                 | `imc`: `RollbackPaired`         | Fixed in [#1303](https://github.com/ardanlabs/kronk/pull/1303) |
 | A request for a model that is still unloading fails                 | `pool`: `NoDuplicateKeyError`   | Fixed in [#1306](https://github.com/ardanlabs/kronk/pull/1306) |
 | Concurrent first requests load more models than the pool's limit    | `pool`: `CapRespected`          | [#1301](https://github.com/ardanlabs/kronk/issues/1301)        |
-| A failed `Unload` leaves the model in memory with no way to free it | `admission`: `MarkedMeansFreed` | [#1302](https://github.com/ardanlabs/kronk/issues/1302)        |
+| A failed `Unload` leaves the model in memory with no way to free it | `admission`: `CanRetryUnload`   | [#1302](https://github.com/ardanlabs/kronk/issues/1302)        |
 
-Read from the code and found by a model, but not yet reproduced:
+Focused scenarios checked in normal CI, in addition to `ColdLoadCap` and
+`InterruptedUnload` for the two open issues above. These are contracts on
+the model. A trace alone does not establish that the input or timing occurs
+in a real application.
+
+| Config | Rule | Contract |
+| --- | --- | --- |
+| `LateJoin` | `NoRetiredResult` | An acquire started after successful invalidation cannot receive the unloaded handle. |
+| `ExpiryRace` | `FreshWait` | A deadline refresh cannot strand a caller waiting for eviction of the now-visible entry. Go bounds this wait at 60 seconds. |
+| `BatchEngineEmpty` | `JobTerminates` | If tokenization returns a non-nil empty slice, a job still finishes or fails. |
+| `ResetPCM` | `FreshFrame` | After reset, a new PCM frame contains no byte from the previous session, even with an empty queue. |
+| `CachedMalina` | `NoDeadHit` | A same-ID cache hit cannot return a handle already closed by a native failure. |
+| `CallbackGate` | `RequestEnds` | A synchronous progress handler unloading a separate idle upscaler cannot block generation forever. |
+| `RenderIdentity` | `PublishedConsistent` | The media snapshot represents the validated prefix even if a template reads the clock again. |
+| `DraftSave` | `SavedPair` | After cancellation and retry, a saved draft, if present, matches the target prefix. |
+| `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
+
+Additional historical findings:
 
 | Finding                                                                                | Rule                                                 |
 | -------------------------------------------------------------------------------------- | ---------------------------------------------------- |
@@ -194,20 +215,18 @@ Read from the code and found by a model, but not yet reproduced:
 | A stream closes without a terminal event on stop (direct `model.Model` callers only)   | `batch`: `TerminalBeforeCloseOnStop`                 |
 | Bucky `Reset` returns nil after a failed flush; a `Feed` that overlaps `Close` is lost | `bucky`: `ResetNilMeansApplied`, `NoAudioLeftBehind` |
 
-The rest of each `Known.cfg` is either a narrower form of the above or marked
-by design.
-
 ## Adding a spec
 
-Add the directory, then add its runs to `RUNS` (and `KNOWN`) in `check.sh`
-its name to the matrix in `.github/workflows/tla.yml`, and the Go files it
-models to `kronk.paths`.
+Add the runs to `RUNS` in `check.sh` and the source paths, including shared
+dependencies, to `kronk.paths`. For a new directory, add it to the matrix
+in `.github/workflows/tla.yml` and skip the historical step for it.
 
 Conventions the existing specs follow:
 
 - One action per atomic Go step, named after the Go function. If an action
   merges several steps, the header says why no other goroutine can tell.
 - An assumption is a named `CONSTANT`, never a silently weaker rule.
-- A rule that fails goes in `Known.cfg`, never stays in a CI config.
+- Keep a failing correctness rule in CI. Use a scratch copy to check that
+  correcting the modelled behaviour makes the same rule pass.
 - Seed a deliberate bug in a scratch copy and confirm a rule catches it. A
   model that cannot fail proves nothing.

@@ -6,11 +6,9 @@
 #   ./check.sh PoolEngine # runs whose config name starts with PoolEngine
 #   ./check.sh --known [pool]  # the *Known.cfg files; see below
 #
-# A *Known.cfg file lists rules the Go code breaks today. With --known each
-# one must still end in a rule violation: a pass means the rule now holds and
-# belongs in the main config, and any other error means the file has rotted.
-# TLC stops at the first rule that fails, so this does not prove that every
-# rule in the file still fails.
+# --known checks the historical counterexamples separately. TLC stops at
+# the first violation, so each run must fail on exactly the named rule.
+# New correctness checks go in RUNS even if they currently fail.
 #
 # Needs Java 11 or later. The TLA+ tools jar is downloaded once, at a pinned
 # release, and verified against a pinned checksum. Set TLA_TOOLS_DIR to choose
@@ -28,25 +26,36 @@ TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla
 RUNS=(
   "pool MCPoolEngine PoolEngine.cfg"
   "pool MCPoolEngine PoolEngineLive.cfg"
+  "pool MCPoolEngine ColdLoadCap.cfg"
+  "pool LateJoin LateJoin.cfg"
+  "pool ExpiryRace ExpiryRace.cfg"
   "admission MCAdmission Admission.cfg"
   "admission MCAdmission AdmissionLive.cfg"
+  "admission MCAdmission InterruptedUnload.cfg"
   "imc MCIMCPublication IMCPublication.cfg"
   "imc MCIMCPublication IMCPublicationLive.cfg"
+  "imc RenderIdentity RenderIdentity.cfg"
+  "imc DraftSave DraftSave.cfg"
   "imcsystem MCIMCSystemPool IMCSystemPool.cfg"
   "imcsystem MCIMCSystemPool IMCSystemPoolLive.cfg"
   "batch MCBatchEngine BatchEngine.cfg"
   "batch MCBatchEngine BatchEngineLive.cfg"
   "batch MCBatchEngine BatchEngineLiveQueue.cfg"
+  "batch MCBatchEngine BatchEngineEmpty.cfg"
   "batchseq MCBatchSeq BatchSeq.cfg"
   "batchseq MCBatchSeq BatchSeqLive.cfg"
   "bucky MCBucky Bucky.cfg"
   "bucky MCBucky BuckyLive.cfg"
   "bucky MCBuckyStream BuckyStream.cfg"
   "bucky MCBuckyStream BuckyStreamLive.cfg"
+  "bucky ResetPCM ResetPCM.cfg"
   "malina MCMalina Malina.cfg"
   "malina MCMalina MalinaLive.cfg"
+  "malina CachedMalina CachedMalina.cfg"
+  "malina CallbackGate CallbackGate.cfg"
   "speech MCSpeech Speech.cfg"
   "speech MCSpeech SpeechLive.cfg"
+  "speech SpeechOutput SpeechOutput.cfg"
   "media MCMediaPrepare MediaPrepare.cfg"
   "media MCMediaPrepare MediaPrepareLive.cfg"
   "lifecycle MCLifecycle Lifecycle.cfg"
@@ -111,6 +120,47 @@ fi
 work="$(mktemp -d)"
 trap 'rm -r "${work}"' EXIT
 
+# Known configs have one rule per line after INVARIANTS or PROPERTIES.
+# Preserve the constants, symmetry and deadlock settings in each copy.
+split_known() {
+  awk -v prefix="${work}/$2" '
+    { sub(/\\\*.*/, "") }
+    !NF { next }
+    $1 == "INVARIANTS" || $1 == "PROPERTIES" { kind = $1; if (NF != 1) exit 1; next }
+    $1 == "CHECK_DEADLOCK" { kind = "" }
+    !kind { base = base $0 "\n"; next }
+    NF != 1 || $1 !~ /^[A-Za-z_][A-Za-z_0-9]*$/ || seen[$1]++ { exit 1 }
+    { name[++n] = $1; section[n] = kind }
+    END {
+      if (!n) exit 1
+      for (i = 1; i <= n; i++) {
+        print base section[i], name[i] > (prefix "." name[i] ".cfg")
+        print name[i]
+      }
+    }
+  ' "$1"
+}
+
+check() {
+  local config=$1 rule=${2:-} code=0 label="${dir}/${cfg}${2:+: $2}"
+  echo "::group::tla: ${label}"
+  (cd "${root}/${dir}" &&
+    java -XX:+UseParallelGC -cp "${jar}" tlc2.TLC \
+      -workers auto -noGenerateSpecTE -metadir "${work}/states-${cfg}-${rule}" \
+      -config "${config}" "${module}") 2>&1 | tee "${work}/result" || code=$?
+  echo "::endgroup::"
+
+  if [[ -z $rule && $code == 0 ]]; then
+    echo "tla: PASS ${label}"
+  elif [[ -n $rule && ( $code == 12 || $code == 13 ) ]] &&
+       grep -Eq "^Error: (Invariant|Action property|Temporal property) ${rule} (is|was) violated\." "${work}/result"; then
+    echo "tla: STILL BROKEN ${label}"
+  else
+    echo "tla: FAIL ${label}: TLC exit code ${code}"
+    failed=1
+  fi
+}
+
 failed=0
 ran=0
 for run in "${RUNS[@]}"; do
@@ -120,32 +170,17 @@ for run in "${RUNS[@]}"; do
   fi
   ran=$((ran + 1))
 
-  echo "::group::tla: ${dir}/${cfg}"
-  code=0
-  (cd "${root}/${dir}" &&
-    java -cp "${jar}" tla2sany.SANY "${module}.tla" &&
-    java -XX:+UseParallelGC -cp "${jar}" tlc2.TLC \
-      -workers auto \
-      -noGenerateSpecTE \
-      -metadir "${work}/${cfg}" \
-      -config "${cfg}" \
-      "${module}") || code=$?
-  echo "::endgroup::"
-
-  if [[ "${want_violation}" -eq 1 ]]; then
-    if [[ "${code}" -eq 12 || "${code}" -eq 13 ]]; then
-      echo "tla: STILL BROKEN ${dir}/${cfg}"
-    elif [[ "${code}" -eq 0 ]]; then
-      echo "tla: FAIL ${dir}/${cfg}: no rule is violated; move the rules to the main config"
-      failed=1
-    else
-      echo "tla: FAIL ${dir}/${cfg}: TLC exit code ${code}"
-      failed=1
-    fi
-  elif [[ "${code}" -eq 0 ]]; then
-    echo "tla: PASS ${dir}/${cfg}"
+  if ! (cd "${root}/${dir}" && java -cp "${jar}" tla2sany.SANY "${module}.tla"); then
+    echo "tla: FAIL ${dir}/${cfg}: SANY failed"
+    failed=1
+  elif [[ $want_violation == 0 ]]; then
+    check "$cfg"
+  elif split_known "${root}/${dir}/${cfg}" "$cfg" > "${work}/rules"; then
+    while read -r rule; do
+      check "${work}/${cfg}.${rule}.cfg" "$rule" </dev/null
+    done < "${work}/rules"
   else
-    echo "tla: FAIL ${dir}/${cfg}"
+    echo "tla: FAIL ${dir}/${cfg}: expected one known rule per line"
     failed=1
   fi
 done

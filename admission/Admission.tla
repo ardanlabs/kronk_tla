@@ -32,7 +32,7 @@
 (* time out while a stream is still counted.  For a speech model it can    *)
 (* also fail in speechEngine.stop when its context ends first: the speech  *)
 (* engine is then closed for good while the model is marked loaded again,  *)
-(* which is a second way into the dead handle of MarkedMeansFreed.  A      *)
+(* which is a second way into the dead handle of CanRetryUnload.  A        *)
 (* request identity is not reused while the model still runs the stream    *)
 (* of its previous use.                                                    *)
 (*                                                                         *)
@@ -431,7 +431,7 @@ PermitCoversLiveWork ==
 UnloadOkMeansFreed == ures = "ok" => freed
 
 -----------------------------------------------------------------------------
-(* Rules the code is known to break; AdmissionKnown.cfg lists them. *)
+(* Additional checks in AdmissionKnown.cfg and InterruptedUnload.cfg. *)
 
 \* 20.5.3: "A permit lasts through ... terminal cleanup of a stream."  The
 \* permit of a cancelled stream is released by the forwarding goroutine, not
@@ -442,8 +442,10 @@ PermitCoversNativeWork == \A r \in Requests : NativeWork(r) => r \in Holders
 \* wait, in Model.Unload, is what keeps NoUseAfterFree true.
 NoWorkAfterMarked == flag => \A r \in Requests : ~NativeWork(r)
 
-\* A handle that is marked unloaded has been freed or is being freed.
-MarkedMeansFreed == flag => freed \/ upc = "model"
+\* A failed unload may leave admission closed. If the native context is
+\* still live, the next Unload must be able to start cleanup again (#1302).
+CanRetryUnload ==
+    flag /\ ~freed /\ upc = "idle" => ENABLED (UnloadBegin /\ upc' # "idle")
 
 -----------------------------------------------------------------------------
 (* Liveness.  Checked under Fairness. *)

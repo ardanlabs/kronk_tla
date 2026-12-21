@@ -3,6 +3,7 @@
 # ignored. drift.sh reports a spec when one of its paths changed in Kronk
 # since the commit in kronk.reviewed.
 pool sdk/pool/engine
+pool go.mod
 
 admission sdk/kronk/admission.go
 admission sdk/kronk/concurrency.go
@@ -11,6 +12,7 @@ admission sdk/kronk/model/model.go
 admission sdk/kronk/model/chat.go
 
 lifecycle sdk/pool/engine
+lifecycle go.mod
 lifecycle sdk/kronk/pool
 lifecycle sdk/kronk/admission.go
 lifecycle sdk/kronk/concurrency.go
@@ -22,6 +24,8 @@ lifecycle sdk/kronk/model/batchgen_shutdown.go
 lifecycle sdk/kronk/model/batchgen_finish.go
 
 batch sdk/kronk/model/chat.go
+batch sdk/kronk/model/prompts.go
+batch go.mod
 batch sdk/kronk/model/batchgen_engine.go
 batch sdk/kronk/model/batchgen_schedule.go
 batch sdk/kronk/model/batchgen_finish.go
@@ -43,28 +47,48 @@ batchseq sdk/kronk/model/model.go
 speech sdk/kronk/speech.go
 speech sdk/kronk/model/speech.go
 speech sdk/kronk/model/speech_engine.go
+speech sdk/kronk/model/internal/speech
 speech sdk/kronk/model/model.go
 
+media sdk/kronk/model/caching_imc_media.go
+media sdk/kronk/model/batchgen_slot_start.go
+media sdk/kronk/model/batchgen_engine.go
+media sdk/kronk/model/model.go
 media sdk/kronk/model/batchgen_media_prepare.go
 media sdk/kronk/model/batchgen_imc_prepare.go
 media sdk/kronk/model/batchgen_schedule.go
 media sdk/kronk/model/batchgen_finish.go
 media sdk/kronk/model/batchgen_shutdown.go
 
+imc go.mod
+imc sdk/kronk/model/chat.go
+imc sdk/kronk/model/prompts.go
+imc sdk/kronk/model/caching.go
 imc sdk/kronk/model/caching_imc.go
+imc sdk/kronk/model/caching_imc_hash.go
+imc sdk/kronk/model/caching_imc_media.go
+imc sdk/kronk/model/batchgen_media_prepare.go
+imc sdk/kronk/model/batchgen_imc_prepare.go
+imc sdk/kronk/model/batchgen_finish.go
 imc sdk/kronk/model/caching_imc_rollback.go
 imc sdk/kronk/model/caching_imc_storage.go
 imc sdk/kronk/model/caching_imc_tokens.go
 imc sdk/kronk/model/caching_imc_media_tokens.go
 imc sdk/kronk/model/imc_checkpoint.go
 imc sdk/kronk/model/speculation_checkpoint.go
+imc sdk/kronk/model/dflash2.go
+imc sdk/kronk/model/internal/speculation/dflash2
 imc sdk/kronk/model/batchgen_slot_start.go
 
 imcsystem sdk/kronk/model/caching_imc_system.go
 imcsystem sdk/kronk/model/caching_imc_tokens.go
+imcsystem sdk/kronk/model/imc_checkpoint.go
+imcsystem sdk/kronk/model/internal/speculation/dflash2/resources.go
 imcsystem sdk/kronk/model/speculation_checkpoint.go
 imcsystem sdk/kronk/model/batchgen_slot_start.go
 
 bucky sdk/bucky
 
 malina sdk/malina
+malina sdk/pool/engine
+malina go.mod

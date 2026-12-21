@@ -49,7 +49,7 @@
 (* (a second buffer between job.ch and the caller); a generation slot      *)
 (* that stageGeneration leaves out of a full batch (deferred-nbatch); a    *)
 (* second caller of stop, which only waits for loopDone; how many          *)
-(* tokens a prompt has (prefill is one decode), the prefill cursor and     *)
+(* tokens a nonempty prompt has (prefill is one decode), the cursor and    *)
 (* exact token budget (any order of slots, with a choice of when the       *)
 (* budget runs out after staging rows); the max_reasoning_tokens           *)
 (* budget, which can only fail a slot; the reasoning recovery checkpoint,  *)
@@ -90,6 +90,7 @@ CONSTANTS
     MaxDeltas,      \* most "delta" responses one job produces
     SlotErrors,     \* TRUE: a slot can fail on its own (start, prepare, staging, sampling, MTP)
     DecodeCanFail,  \* TRUE: the shared llama decode can fail
+    EmptyPrompts,   \* text jobs with a non-nil, zero-length prefillTokens
     Stuck           \* jobs whose consumer may stop reading and never cancel
 
 ASSUME /\ QueueCap \in Nat \ {0}
@@ -97,6 +98,7 @@ ASSUME /\ QueueCap \in Nat \ {0}
        /\ MaxDeltas \in Nat
        /\ SlotErrors \in BOOLEAN
        /\ DecodeCanFail \in BOOLEAN
+       /\ EmptyPrompts \subseteq Jobs
        /\ Stuck \subseteq Jobs
        /\ NoJob \notin Jobs
 
@@ -569,9 +571,13 @@ Stage(s) ==
         /\ s \in todo
         /\ todo' = todo \ {s}
         /\ \/ /\ sphase[s] = "gen" \/ OnlyPrefillLeft
-              /\ IF cancelled[j] \/ (sphase[s] = "prefill" /\ shutClosed)
-                 THEN Finish(s, j, FALSE) /\ UNCHANGED rows
-                 ELSE rows' = rows \cup {<<s, j>>} /\ Skip
+              /\ CASE cancelled[j] \/ (sphase[s] = "prefill" /\ shutClosed) ->
+                       Finish(s, j, FALSE) /\ UNCHANGED rows
+                    [] ~cancelled[j] /\ ~shutClosed /\ sphase[s] = "prefill" /\ j \in EmptyPrompts ->
+                       \* addPrefillChunk returns success without a staged slot.
+                       \* No row means no commit to advance this prompt.
+                       Skip /\ UNCHANGED rows
+                    [] OTHER -> rows' = rows \cup {<<s, j>>} /\ Skip
            \/ /\ SlotErrors
               /\ Finish(s, j, FALSE)
               /\ UNCHANGED rows

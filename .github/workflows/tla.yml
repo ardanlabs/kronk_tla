@@ -53,11 +53,9 @@ jobs:
       - name: Model check
         run: bash check.sh "${{ matrix.spec }}"
 
-      # The *Known.cfg files list rules the Go code breaks today. This step
-      # fails when one stops failing (move the rule to the main config) or no
-      # longer parses. The imc and media specs have no such file.
+      # Check historical traces even when a new correctness check fails.
       - name: Known rules still fail
-        if: matrix.spec != 'imc' && matrix.spec != 'media'
+        if: "!cancelled() && matrix.spec != 'imc' && matrix.spec != 'media'"
         run: bash check.sh --known "${{ matrix.spec }}"
 
   report:

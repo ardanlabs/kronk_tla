@@ -38,7 +38,7 @@
 (*     handle) and storeLoaded, with the cache.Invalidate that follows a   *)
 (*     store during shutdown.  The handle is unpublished until stored.     *)
 (*     itemsInPool rises only here, after the load, which matters only     *)
-(*     when Budget > MaxItems (issue #1301, PoolEngineKnown.cfg).          *)
+(*     when Budget > MaxItems (issue #1301, ColdLoadCap.cfg).              *)
 (*   - LoadLook: c.ticket(key) and the cache lookup of the shared load.    *)
 (*     pool models them as two steps.                                      *)
 (*   - EvictIdle: the choice of a victim and Pool.invalidate.  pool        *)

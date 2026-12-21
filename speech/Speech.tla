@@ -48,6 +48,7 @@
 (* A step of a slot (speechEngine.step: prepare and execution.Step) is     *)
 (* two actions, Check (which starts it) and StepEnd, so that cancellation, *)
 (* stop and the caller's claim can fall inside the native call.           *)
+(* SpeechOutput.tla also splits output read from error classification.    *)
 (*                                                                         *)
 (* Left out on purpose: audio, voices, the adapters and what a step        *)
 (* computes (a step either needs another round, finishes, fails, or fails  *)
@@ -395,22 +396,24 @@ StepKinds ==
     {"done"} \cup (IF StepCanFail THEN {"err"} ELSE {})
              \cup (IF FatalCanHappen THEN {"fatal"} ELSE {})
 
+CompleteStep(kind) ==
+    /\ epc = "native"
+    /\ \E rc \in ResetCauses : Shutdown(IF kind = "fatal" THEN "fatal" ELSE rc)
+    /\ Finish(cur, slotJob[cur])
+    /\ Advance(TRUE)
+    /\ UNCHANGED <<callVars, claimer, started, steps, submitters, queue, unloadVars>>
+
 \* speechEngine.step returns (prepare and execution.Step, native).  The job
 \* needs another round, or it is done or failed: finish it.  A fatal error
 \* calls shutdown before finish.
 StepEnd ==
-    LET j == slotJob[cur]
-    IN  /\ epc = "native"
-        /\ \/ /\ steps[j] < MaxSteps
-              /\ steps' = [steps EXCEPT ![j] = @ + 1]
-              /\ Advance(TRUE)
-              /\ UNCHANGED <<sends, slotJob, accepting, stopErr>>
-           \/ \E kind \in StepKinds, rc \in ResetCauses :
-                /\ Shutdown(IF kind = "fatal" THEN "fatal" ELSE rc)
-                /\ Finish(cur, j)
-                /\ Advance(TRUE)
-                /\ UNCHANGED steps
-        /\ UNCHANGED <<callVars, claimer, started, submitters, queue, unloadVars>>
+    \/ /\ epc = "native"
+       /\ steps[slotJob[cur]] < MaxSteps
+       /\ steps' = [steps EXCEPT ![slotJob[cur]] = @ + 1]
+       /\ Advance(TRUE)
+       /\ UNCHANGED <<callVars, claimer, started, submitters, queue, unloadVars,
+                      sends, slotJob, accepting, stopErr>>
+    \/ \E kind \in StepKinds : CompleteStep(kind)
 
 \* Nothing was active: the select over requestQ (the job goes to slot 0
 \* if this loop claims it) and stopCh.

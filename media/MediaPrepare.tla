@@ -26,7 +26,9 @@
 (* The protocol in one paragraph.  A media request gets a slot and a       *)
 (* fresh mtmd context, and a worker goroutine decodes its media into       *)
 (* bitmaps and tokenizes them into chunks.  Until the worker closes done,  *)
-(* only the worker touches those and the mtmd context.  The batch loop     *)
+(* only the worker touches those and the mtmd context.  On IMC failure,    *)
+(* newIMCMediaPreparation (caching_imc_media.go) frees its private objects *)
+(* before returning; on success it gives them to setup.  The batch loop    *)
 (* never waits for a worker it does not have to: it looks at done without  *)
 (* blocking (hasRunnableSlots, resumeMediaSetup), and the worker calls     *)
 (* wake after done so an idle loop looks again.  A slot whose worker has   *)
@@ -53,9 +55,8 @@
 (*     touches what it writes until done is closed.                        *)
 (*                                                                         *)
 (* Left out on purpose: text-only requests (no worker); the number of      *)
-(* media items (one bitmap stands for all); the IMC media path as a path   *)
-(* of its own (newIMCMediaPreparation makes the same resources and the     *)
-(* hand-over moves setup.media as startSlotMedia moves bitmaps and         *)
+(* media items (one bitmap stands for all); IMC details after preparation  *)
+(* (the hand-over moves setup.media as startSlotMedia moves bitmaps and   *)
 (* chunks); prefill, generation and delivery beyond "a running slot either *)
 (* finishes or needs one more round"; parked delivery and finishPending    *)
 (* (the MTP deferral), which only ever see slots whose worker is done;     *)
@@ -103,8 +104,10 @@ VARIABLES
     wpc,          \* wpc[j]: where j's worker is
     werr,         \* werr[j]: setup.err is set
     setupCancel,  \* setupCancel[j]: setup.cancel has been called
-    held,         \* held[j][r]: who holds resource r of j: "setup", "slot"
-    nfree,        \* nfree[j][r]: how often resource r of j was freed
+    allocated,    \* allocated[j]: every resource ever created for j
+    held,         \* held[j][r]: private to the IMC worker, in setup or in the slot
+    localFree,    \* localFree[j][r]: frees by the IMC worker on error
+    nfree,        \* nfree[j][r]: frees by the engine (setup or slot)
     ctxSt,        \* ctxSt[j]: j's per-request mtmd context
     ctxFree,      \* ctxFree[j]: how often it was freed
     sjob,         \* sjob[k]: the job of slot k (active iff not NoJob)
@@ -120,7 +123,7 @@ VARIABLES
 
 jobVars  == <<jpc, cancelled, res, gen>>
 workVars == <<wpc, werr, setupCancel>>
-resVars  == <<held, nfree, ctxSt, ctxFree>>
+resVars  == <<allocated, held, localFree, nfree, ctxSt, ctxFree>>
 slotVars == <<sjob, ms>>
 engVars  == <<queue, pending, wakeTok, shut, epc, cur, mode, modelFreed>>
 
@@ -130,6 +133,7 @@ Slots == 1..NSlots
 
 \* The resources a worker makes: bitmaps and the input chunks.
 Kinds == {"bitmap", "chunks"}
+Resources == Kinds \cup {"context"}
 
 Range(s) == {s[i] : i \in 1..Len(s)}
 
@@ -139,7 +143,7 @@ Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 Done(j) == wpc[j] \in {"wake", "exited"}
 
 \* The worker may still touch its resources and the mtmd context.
-Touching(j) == wpc[j] \in {"bitmap", "tokenize", "close"}
+Touching(j) == wpc[j] \in {"bitmap", "tokenize", "cleanup", "close"}
 
 \* The context the worker sees: derived from the job's.
 CtxDone(j) == cancelled[j] \/ setupCancel[j]
@@ -149,10 +153,12 @@ TypeOK ==
     /\ cancelled \in [Jobs -> BOOLEAN]
     /\ res \in [Jobs -> {"none", "ok", "err", "cancel", "shutdown"}]
     /\ gen \in [Jobs -> 0..1]
-    /\ wpc \in [Jobs -> {"none", "bitmap", "tokenize", "close", "wake", "exited"}]
+    /\ wpc \in [Jobs -> {"none", "bitmap", "tokenize", "cleanup", "close", "wake", "exited"}]
     /\ werr \in [Jobs -> BOOLEAN]
     /\ setupCancel \in [Jobs -> BOOLEAN]
-    /\ held \in [Jobs -> [Kinds -> SUBSET {"setup", "slot"}]]
+    /\ allocated \in [Jobs -> SUBSET Resources]
+    /\ held \in [Jobs -> [Kinds -> SUBSET {"worker", "setup", "slot"}]]
+    /\ localFree \in [Jobs -> [Kinds -> Nat]]
     /\ nfree \in [Jobs -> [Kinds -> Nat]]
     /\ ctxSt \in [Jobs -> {"none", "live", "freed"}]
     /\ ctxFree \in [Jobs -> Nat]
@@ -176,7 +182,9 @@ Init ==
     /\ wpc = [j \in Jobs |-> "none"]
     /\ werr = [j \in Jobs |-> FALSE]
     /\ setupCancel = [j \in Jobs |-> FALSE]
+    /\ allocated = [j \in Jobs |-> {}]
     /\ held = [j \in Jobs |-> [r \in Kinds |-> {}]]
+    /\ localFree = [j \in Jobs |-> [r \in Kinds |-> 0]]
     /\ nfree = [j \in Jobs |-> [r \in Kinds |-> 0]]
     /\ ctxSt = [j \in Jobs |-> "none"]
     /\ ctxFree = [j \in Jobs |-> 0]
@@ -202,8 +210,9 @@ ReleaseSlots(F, why, h) ==
     LET JF == {sjob[k] : k \in F}
         Of(j) == CHOOSE k \in F : sjob[k] = j
     IN  /\ held' = [j \in Jobs |-> IF j \in JF THEN [r \in Kinds |-> {}] ELSE h[j]]
+        /\ UNCHANGED <<allocated, localFree>>
         /\ nfree' = [j \in Jobs |->
-                       IF j \in JF THEN [r \in Kinds |-> nfree[j][r] + Cardinality(h[j][r])]
+                       IF j \in JF THEN [r \in Kinds |-> nfree[j][r] + Cardinality(h[j][r] \cap {"setup", "slot"})]
                        ELSE nfree[j]]
         /\ ctxFree' = [j \in Jobs |->
                          IF j \in JF /\ ctxSt[j] # "none" THEN ctxFree[j] + 1 ELSE ctxFree[j]]
@@ -268,33 +277,49 @@ UnloadFree ==
 -----------------------------------------------------------------------------
 (* The worker goroutine of queueMediaSetup, running mediaSetup.prepare. *)
 
-\* ctx.Err(), then newMediaBitmap (native).
+\* ctx.Err(), then newMediaBitmap (native). Ordinary preparation writes
+\* directly to setup; newIMCMediaPreparation builds a private result.
 WBitmap(j) ==
     /\ wpc[j] = "bitmap"
     /\ IF CtxDone(j)
        THEN /\ werr' = [werr EXCEPT ![j] = TRUE]
             /\ wpc' = [wpc EXCEPT ![j] = "close"]
-            /\ UNCHANGED held
-       ELSE \/ /\ held' = [held EXCEPT ![j]["bitmap"] = {"setup"}]
+            /\ UNCHANGED <<allocated, held>>
+       ELSE \/ /\ allocated' = [allocated EXCEPT ![j] = @ \cup {"bitmap"}]
+               /\ \E owner \in {"worker", "setup"} : held' = [held EXCEPT ![j]["bitmap"] = {owner}]
                /\ wpc' = [wpc EXCEPT ![j] = "tokenize"]
                /\ UNCHANGED werr
             \/ /\ PrepareCanFail
                /\ werr' = [werr EXCEPT ![j] = TRUE]
                /\ wpc' = [wpc EXCEPT ![j] = "close"]
-               /\ UNCHANGED held
-    /\ UNCHANGED <<jobVars, setupCancel, nfree, ctxSt, ctxFree, slotVars, engVars>>
+               /\ UNCHANGED <<allocated, held>>
+    /\ UNCHANGED <<jobVars, setupCancel, localFree, nfree, ctxSt, ctxFree, slotVars, engVars>>
 
 \* ctx.Err(), InputChunksInit, tokenizeMedia (native), the last ctx.Err().
 WTokenize(j) ==
     /\ wpc[j] = "tokenize"
     /\ IF CtxDone(j)
        THEN /\ werr' = [werr EXCEPT ![j] = TRUE]
-            /\ UNCHANGED held
-       ELSE /\ held' = [held EXCEPT ![j]["chunks"] = {"setup"}]
-            /\ \/ UNCHANGED werr
-               \/ PrepareCanFail /\ werr' = [werr EXCEPT ![j] = TRUE]
+            /\ UNCHANGED <<allocated, held>>
+       ELSE /\ allocated' = [allocated EXCEPT ![j] = @ \cup {"chunks"}]
+            /\ \/ /\ UNCHANGED werr
+                  /\ held' = [held EXCEPT ![j] = [r \in Kinds |-> {"setup"}]]
+               \/ /\ PrepareCanFail
+                  /\ werr' = [werr EXCEPT ![j] = TRUE]
+                  /\ held' = [held EXCEPT ![j]["chunks"] = held[j]["bitmap"]]
+    /\ wpc' = [wpc EXCEPT ![j] = IF werr'[j] /\ "worker" \in held[j]["bitmap"]
+                                   THEN "cleanup" ELSE "close"]
+    /\ UNCHANGED <<jobVars, setupCancel, localFree, nfree, ctxSt, ctxFree, slotVars, engVars>>
+
+\* newIMCMediaPreparation's deferred p.free() on error, before close(done).
+\* No private pointer escapes to setup; the slot still owns the context.
+WCleanup(j) ==
+    /\ wpc[j] = "cleanup"
+    /\ localFree' = [localFree EXCEPT ![j] = [r \in Kinds |->
+                         localFree[j][r] + (IF "worker" \in held[j][r] THEN 1 ELSE 0)]]
+    /\ held' = [held EXCEPT ![j] = [r \in Kinds |-> held[j][r] \ {"worker"}]]
     /\ wpc' = [wpc EXCEPT ![j] = "close"]
-    /\ UNCHANGED <<jobVars, setupCancel, nfree, ctxSt, ctxFree, slotVars, engVars>>
+    /\ UNCHANGED <<jobVars, werr, setupCancel, allocated, nfree, ctxSt, ctxFree, slotVars, engVars>>
 
 \* The deferred close(setup.done).
 WClose(j) ==
@@ -424,6 +449,8 @@ FillSlots ==
                  /\ ms' = [k \in Slots |-> IF k \in OkSlots THEN "unready" ELSE ms[k]]
                  /\ wpc' = [j \in Jobs |-> IF j \in AJ \ bad THEN "bitmap" ELSE wpc[j]]
                  /\ ctxSt' = [j \in Jobs |-> IF j \in AJ \ bad THEN "live" ELSE ctxSt[j]]
+                 /\ allocated' = [j \in Jobs |-> IF j \in AJ \ bad THEN allocated[j] \cup {"context"}
+                                                 ELSE allocated[j]]
                  /\ jpc' = [j \in Jobs |->
                               IF j \in AJ \ bad THEN "slot"
                               ELSE IF j \in bad \cup CJ THEN "done"
@@ -436,7 +463,7 @@ FillSlots ==
         /\ pending' = R.rem
         /\ queue' = <<>>
         /\ epc' = "decode"
-        /\ UNCHANGED <<cancelled, gen, werr, setupCancel, held, nfree, ctxFree,
+        /\ UNCHANGED <<cancelled, gen, werr, setupCancel, held, localFree, nfree, ctxFree,
                        wakeTok, shut, cur, mode, modelFreed>>
 
 \* processBatch after admission: stageGeneration (a cancelled job is
@@ -526,7 +553,7 @@ DrainQueue ==
                        cur, mode, modelFreed>>
 
 -----------------------------------------------------------------------------
-WorkerStep(j) == WBitmap(j) \/ WTokenize(j) \/ WClose(j) \/ WWake(j)
+WorkerStep(j) == WBitmap(j) \/ WTokenize(j) \/ WCleanup(j) \/ WClose(j) \/ WWake(j)
 
 LoopStep ==
     \/ Top \/ Arm \/ Idle \/ ReleaseCanceled \/ ResumeMediaSetup \/ FillSlots
@@ -548,13 +575,15 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 -----------------------------------------------------------------------------
 (* Safety.  Each of these must hold in every reachable state. *)
 
-\* Rule 1.  Nothing a worker may still touch is freed: not its bitmaps or
-\* chunks, not the slot's mtmd context, not the model or projector.  This
-\* is what "free joins done first, on every path" buys.
+\* Rule 1.  The engine must join done before any free. Only the worker may
+\* release private resources early, after failure and before closing done.
 NoFreeWhileTouching ==
     \A j \in Jobs :
-        Touching(j) => /\ \A r \in Kinds : nfree[j][r] = 0
+        Touching(j) => /\ \A r \in Kinds :
+                              /\ nfree[j][r] = 0
+                              /\ localFree[j][r] > 0 => werr[j] /\ wpc[j] = "close" /\ held[j][r] = {}
                        /\ ctxSt[j] = "live"
+                       /\ ctxFree[j] = 0
                        /\ ~modelFreed
 
 \* Rule 2.  A slot whose worker may still run is neither released nor
@@ -569,11 +598,17 @@ ReadyMeansDone ==
 
 \* Rule 3.  Each resource has one owner at a time and is freed at most once.
 OneOwner ==
-    \A j \in Jobs : \A r \in Kinds : Cardinality(held[j][r]) <= 1
+    \A j \in Jobs : \A r \in Kinds :
+        /\ Cardinality(held[j][r]) <= 1
+        /\ "worker" \in held[j][r] => wpc[j] \in {"tokenize", "cleanup"}
+
+\* Job identities are single-use, so each resource is allocated zero or
+\* one time. Dropping a pointer is not a free, and hand-over is not an allocation.
+AllocCount(j, r) == IF r \in allocated[j] THEN 1 ELSE 0
+FreeCount(j, r) == IF r = "context" THEN ctxFree[j] ELSE localFree[j][r] + nfree[j][r]
 
 NoDoubleFree ==
-    \A j \in Jobs : /\ \A r \in Kinds : nfree[j][r] <= 1
-                    /\ ctxFree[j] <= 1
+    \A j \in Jobs : \A r \in Resources : FreeCount(j, r) <= AllocCount(j, r)
 
 \* Rule 3.  20.5.3: "Release each owned permit, counter, reservation and
 \* worker exactly once, including early errors."  A job that has ended has
@@ -584,6 +619,7 @@ EndedMeansReleased ==
         jpc[j] = "done" => /\ wpc[j] \in {"none", "wake", "exited"}
                            /\ \A r \in Kinds : held[j][r] = {}
                            /\ ctxSt[j] # "live"
+                           /\ \A r \in Resources : FreeCount(j, r) = AllocCount(j, r)
 
 \* A slot holds at most one job, and a job in a slot is in exactly one.
 SlotsConsistent ==

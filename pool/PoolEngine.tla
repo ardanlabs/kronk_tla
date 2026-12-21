@@ -120,16 +120,18 @@ Init ==
 -----------------------------------------------------------------------------
 \* The shared load for key[c] returns.  The leader and every caller waiting
 \* on the same key receive the same result (singleflight).
-Finish(c, ok, err) ==
+Deliver(c, ok, err, retired) ==
     LET k     == key[c]
         group == {c} \cup {w \in Clients : pc[w] = "wait" /\ key[w] = k}
     IN  /\ pc' = [x \in Clients |->
                     IF x \in group THEN (IF ok THEN "have" ELSE "idle") ELSE pc[x]]
         /\ stale' = [x \in Clients |->
-                       IF x \in group THEN (ok /\ stale[c]) ELSE stale[x]]
+                       IF x \in group THEN (ok /\ retired) ELSE stale[x]]
         /\ lastErr' = [x \in Clients |-> IF x \in group THEN err ELSE lastErr[x]]
         /\ leader' = [leader EXCEPT ![k] = NoClient]
         /\ watch' = [watch EXCEPT ![c] = "none"]
+
+Finish(c, ok, err) == Deliver(c, ok, err, stale[c])
 
 \* The handle for k is marked unloaded.  Every caller that was given it but
 \* has not been admitted yet now holds a handle that refuses work.
@@ -282,20 +284,24 @@ Load(c) ==
                        key, victim, shut, spc>>
 
 \* storeLoaded, one section under lifecycleMu and ticketsMu: a new ticket,
-\* cache.Set and itemsInPool.Add(1).  While the pool is open the shared load
-\* then returns the handle.
-Store(c) ==
+\* cache.Set and itemsInPool.Add(1).
+StoreLoaded(c) ==
     LET k == key[c]
     IN  /\ pc[c] = "store"
         /\ tickets' = tickets \cup {k}
         /\ cache' = cache \cup {k}
         /\ items' = items + 1
-        /\ IF shut
-           THEN /\ pc' = [pc EXCEPT ![c] = "reject"]
-                /\ UNCHANGED <<stale, lastErr, leader, watch>>
-           ELSE Finish(c, TRUE, "none")
         /\ UNCHANGED <<live, zombie, reserved, active, evState, evErr,
                        key, victim, shut, spc>>
+
+\* Here publication and singleflight completion are one step. LateJoin
+\* separates them so a new caller can join after the handle is retired.
+Store(c) ==
+    /\ StoreLoaded(c)
+    /\ IF shut
+       THEN /\ pc' = [pc EXCEPT ![c] = "reject"]
+            /\ UNCHANGED <<stale, lastErr, leader, watch>>
+       ELSE Finish(c, TRUE, "none")
 
 \* A handle stored after shutdown began is invalidated and never returned.
 Reject(c) ==
@@ -326,7 +332,8 @@ Release(c) ==
     /\ UNCHANGED <<poolVars, key, victim, watch, stale, lastErr, leader, shut, spc>>
 
 -----------------------------------------------------------------------------
-\* Pool.Invalidate, and idle expiry (TTL), which removes an entry the same way.
+\* Pool.Invalidate and idle expiry (TTL). Here a miss due to expiry means
+\* removal; ExpiryRace separates loss of visibility from physical removal.
 Invalidate(k) ==
     /\ k \in cache
     /\ Remove(k)
