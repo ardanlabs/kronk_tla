@@ -22,23 +22,23 @@ VARIABLE
 Initial == Init /\ phase = "load"
 
 LoadOne ==
-    /\ phase = "load" /\ K \notin cache
+    /\ phase = "load" /\ pc[Reader] # "have"
     /\ Start(Reader, K) \/ ClientStep(Reader)
-    /\ pc'[Reader] # "idle"
+    /\ pc'[Reader] \notin {"release", "failed"}
     /\ UNCHANGED phase
 
 \* pool.go: GetExisting takes no lifecycleMu. At 119s of a 120s TTL,
 \* Otter v2.4.0 cache_impl.go:calcExpiresAtAfterRead has checked the
 \* clock and value identity, but has not yet moved the deadline to 239s.
 CheckRead ==
-    /\ phase = "load" /\ K \in cache
+    /\ phase = "load" /\ pc[Reader] = "have" /\ K \in cache
     /\ phase' = "checked"
     /\ UNCHANGED vars
 
 \* Neither the clock nor CASExpiresAt changes the physical node's owner.
 KeepNode ==
-    UNCHANGED <<live, zombie, tickets, reserved, items, active, evState,
-                evErr, pc, key, victim, watch, stale, lastErr, leader, shut, spc>>
+    UNCHANGED <<live, zombie, tickets, reserved, items, pending, rejected, active,
+                evState, evErr, pc, key, victim, watch, stale, lastErr, retried, leader, shut, spc>>
 
 \* Crossing 120s hides the node without queuing Pool.eviction.
 Expire ==

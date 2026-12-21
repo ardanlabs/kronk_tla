@@ -6,7 +6,8 @@
 (* distinguish native end positions. No System cache, rollback, resident  *)
 (* sequence shortcut, competing store writer or failed target transfers.  *)
 (*                                                                       *)
-(* Take the independent KV-only case (DFlash2, supported text sampling).  *)
+(* Take the independent KV-only case (DFlash2, text prefill). A request  *)
+(* can finish after one token without ever calling PlanGeneration.       *)
 (* pendingH is empty even on success. Check the snapshot sent to storage, *)
 (* not a store import, adoption of the wrong draft or generated output.   *)
 EXTENDS IMCPublication
@@ -59,8 +60,10 @@ RestorePair ==
     /\ live' = IF draft = job[J].bor THEN draft ELSE 0
     /\ UNCHANGED <<draft, saved, cancelled>>
 
-\* DFlash2 Synchronize (internal/speculation/dflash2/resources.go) can
-\* extend only contiguous coverage. A missing prefix disables drafting.
+\* DFlash2 AfterPrefill runs even for unsupported sampling. SynchronizeTarget
+\* (internal/speculation/dflash2/sync.go) validates contiguous coverage and
+\* advances it only after all chunks succeed. Assume successful capture and
+\* injection for valid rows. A missing prefix disables the checkpoint.
 \* imcCommitSession (caching_imc.go) resets the old draft for media only.
 PrepareText ==
     /\ PrepDone(J)

@@ -1,14 +1,15 @@
 ---------------------------- MODULE ALifecycle ----------------------------
 EXTENDS Lifecycle
 
-\* One reservation belongs either to a load or to a published ticket.
+\* Exactly one owner: a load, its rejected handle or a published ticket.
 \* While a handle is out of the cache, its callback owns that ticket up
 \* to and including the step after the native free, before EvictRelease.
 Ownership ==
     /\ Cardinality(reserved) <= Budget
     /\ \A k \in Keys :
-         /\ (k \in reserved) <=> (lpc[k] = "load" \/ k \in tickets)
-         /\ lpc[k] \in {"reserve", "evwait", "load"} => k \notin tickets
+         /\ (k \in reserved) <=> (lpc[k] = "load" \/ rejected[k] # NoH \/ k \in tickets)
+         /\ rejected[k] # NoH => lpc[k] \in {"none", "begin", "retry"}
+         /\ lpc[k] \in {"reserve", "evwait", "budget", "budgetwait", "load"} => k \notin tickets
          /\ cache[k] # NoH => hkey[cache[k]] = k
          /\ LET callbacks == {h \in Handles : hkey[h] = k /\ evc[h] # "none"}
             IN Cardinality(callbacks) + (IF cache[k] = NoH THEN 0 ELSE 1)
@@ -18,24 +19,24 @@ Ownership ==
 
 PoolOwns(h) == evc[h] # "none" \/ cache[hkey[h]] = h
 
-\* Handle numbers are never reused. Failed validation may leave an
-\* unowned marked handle, and failed unload may restore a marked one.
+\* Handle numbers are never reused. An interrupted unload leaves a native
+\* model, either still private to the pool or restored for another eviction.
 Lifetime ==
     \A h \in Handles :
         /\ (hst[h] # "none") <=> (h < nextH)
         /\ h < nextH => hkey[h] \in Keys
-        /\ evc[h] \in {"queued", "unload"} => Alive(h)
-        /\ evc[h] = "wait" => hst[h] = "live"
-        /\ evc[h] = "model" => hst[h] = "marked"
+        /\ evc[h] \in {"queued", "unload", "wait"} => hst[h] \in {"live", "failed"}
+        /\ (evc[h] = "model") <=> (hst[h] = "marked")
         /\ evc[h] = "release" => hst[h] = "freed"
-        /\ hst[h] = "live" => PoolOwns(h)
+        /\ Alive(h) => PoolOwns(h) \/ rejected[hkey[h]] = h
 
 \* A cancelled caller can be idle before ModelFinish. Its native stream
 \* still pins the handle and its reservation, but not the admission permit.
 Requests ==
     \A c \in Clients :
+        /\ hh[c] < nextH
         /\ pc[c] \in {"have", "wait", "run", "stream"} \/ mstream[c]
-           => hh[c] \in Handles /\ hh[c] < nextH
+           => hh[c] \in Handles
         /\ NativeWork(c) => PoolOwns(hh[c]) /\ hkey[hh[c]] \in reserved
         /\ mstream[c] => pc[c] \in {"idle", "stream"}
         /\ pc[c] = "stream" /\ ~mstream[c] => mterm[c]
@@ -54,6 +55,8 @@ IndInv ==
     /\ AdmittedOnLiveHandle
     /\ StreamEndsWithTerminal
     /\ CacheHoldsAlive
+    /\ RejectedRetained
+    /\ CapRespected
     /\ TicketsReserved
     /\ CounterMatchesTickets
     /\ NoDuplicateKeyError

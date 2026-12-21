@@ -28,12 +28,9 @@
 (* time (a timeout is an action that may happen at any moment it is        *)
 (* armed), the model-level counter for sync requests (it is nested inside  *)
 (* the permit), the batch engine's queue and slots, and a handle with no   *)
-(* batch engine.  For an embedding or rerank model, Model.Unload can only  *)
-(* time out while a stream is still counted.  For a speech model it can    *)
-(* also fail in speechEngine.stop when its context ends first: the speech  *)
-(* engine is then closed for good while the model is marked loaded again,  *)
-(* which is a second way into the dead handle of CanRetryUnload.  A        *)
-(* request identity is not reused while the model still runs the stream    *)
+(* batch engine.  The model failure considered here is an interruption    *)
+(* before the native context is freed, not an error reported after free.  *)
+(* A request identity is not reused while the model still runs the stream  *)
 (* of its previous use.                                                    *)
 (*                                                                         *)
 (* Run:  the command is at the top of Admission.cfg and AdmissionLive.cfg  *)
@@ -67,8 +64,8 @@ VARIABLES
     active,     \* Kronk.activeStreams
     \* @type: Int;
     mActive,    \* Model.activeStreams
-    \* @type: Bool;
-    flag,       \* Kronk.shutdownFlag
+    \* @type: Str;
+    state,      \* Kronk.state, guarded by krn.shutdown
     \* @type: Bool;
     freed,      \* Model.Unload has freed the native context
     \* @type: Str;
@@ -88,10 +85,10 @@ VARIABLES
     \* @type: Str -> Bool;
     mstream     \* mstream[r]: the model runs a stream for r (counted in mActive)
 
-vars == <<permits, active, mActive, flag, freed, upc, expired, ures,
+vars == <<permits, active, mActive, state, freed, upc, expired, ures,
           pc, shape, cancelled, gone, mstream>>
 
-handleVars == <<flag, freed, upc, expired, ures>>
+handleVars == <<state, freed, upc, expired, ures>>
 
 \* Requests that own a permit: admitted, and not yet at the receive in
 \* releaseAdmission.  A stream that was returned to its caller is among them.
@@ -107,7 +104,7 @@ TypeOK ==
     /\ permits \in 0..Capacity
     /\ active \in 0..Cardinality(Requests)
     /\ mActive \in 0..Cardinality(Requests)
-    /\ flag \in BOOLEAN
+    /\ state \in {"ready", "unloading", "failed", "unloaded"}
     /\ freed \in BOOLEAN
     /\ upc \in {"idle", "wait", "model"}
     /\ expired \in BOOLEAN
@@ -123,7 +120,7 @@ Init ==
     /\ permits = 0
     /\ active = 0
     /\ mActive = 0
-    /\ flag = FALSE
+    /\ state = "ready"
     /\ freed = FALSE
     /\ upc = "idle"
     /\ expired = FALSE
@@ -151,13 +148,13 @@ Call(r, s) ==
     /\ pc' = [pc EXCEPT ![r] = "enter"]
     /\ UNCHANGED <<permits, active, mActive, handleVars, cancelled, gone, mstream>>
 
-\* acquireAdmission, the mutex section: refuse an unloaded handle, else
-\* activeStreams.Add(1).  Unload holds the same mutex for its whole wait, and
-\* Lock does not look at the request's context.
+\* acquireAdmission: only modelReady can count up, even when a failed
+\* shutdown can be retried. Unload holds the mutex for its activeStreams
+\* wait, not for model cleanup. Lock ignores the request's context.
 Enter(r) ==
     /\ pc[r] = "enter"
     /\ upc # "wait"
-    /\ IF flag
+    /\ IF state # "ready"
        THEN Leave(r) /\ UNCHANGED active
        ELSE /\ active' = active + 1
             /\ pc' = [pc EXCEPT ![r] = "wait"]
@@ -232,10 +229,10 @@ ModelFinish(r) ==
 
 \* The model is certain to end the stream: someone drains its channel, or the
 \* context is done, or batchEngine.stop was called (Model.Unload calls it
-\* right after shutdownFlag is set, and drainSlots then ends every stream).
+\* after the transition to unloading, and drainSlots ends every stream).
 \* Otherwise the last responses may wait in batchEngine.parkDelivery for a
 \* reader that is gone.
-Draining(r) == cancelled[r] \/ pc[r] = "stream" \/ flag
+Draining(r) == cancelled[r] \/ pc[r] = "stream" \/ state # "ready"
 
 \* The forwarding goroutine: range over the model's channel ends because the
 \* model closed it.
@@ -304,14 +301,15 @@ Abandon(r) ==
     /\ UNCHANGED <<permits, active, mActive, handleVars, pc, shape, mstream>>
 
 -----------------------------------------------------------------------------
-\* Kronk.Unload: krn.shutdown.Lock and the shutdownFlag check.
+\* Kronk.unload: take krn.shutdown. A concurrent call during model cleanup
+\* returns "already unloaded" without disturbing the owner's deadline or
+\* progress. A retry from modelUnloadFailed starts with a fresh context.
 UnloadBegin ==
-    /\ upc = "idle"
-    /\ expired' = FALSE
-    /\ IF flag
-       THEN ures' = "already" /\ UNCHANGED upc
-       ELSE upc' = "wait" /\ UNCHANGED ures
-    /\ UNCHANGED <<permits, active, mActive, flag, freed, pc, shape, cancelled,
+    /\ upc # "wait"
+    /\ IF state \in {"unloading", "unloaded"}
+       THEN ures' = "already" /\ UNCHANGED <<upc, expired>>
+       ELSE upc' = "wait" /\ expired' = FALSE /\ UNCHANGED ures
+    /\ UNCHANGED <<permits, active, mActive, state, freed, pc, shape, cancelled,
                    gone, mstream>>
 
 \* The environment: the context given to Unload is done.  Unload adds a five
@@ -321,51 +319,54 @@ UnloadDeadline ==
     /\ upc # "idle"
     /\ ~expired
     /\ expired' = TRUE
-    /\ UNCHANGED <<permits, active, mActive, flag, freed, upc, ures, pc, shape,
+    /\ UNCHANGED <<permits, active, mActive, state, freed, upc, ures, pc, shape,
                    cancelled, gone, mstream>>
 
-\* Kronk.Unload: the loop sees activeStreams.Load() = 0, sets shutdownFlag and
-\* unlocks.  The loop does not look at the context when the count is zero.
-\* No request can count up in between: that needs the mutex.
+\* Kronk.unload: mark modelUnloading and unlock. No request can count up
+\* between the zero check and the mark. On retry the count is already zero;
+\* the loop does not look at the context in that case.
 UnloadMark ==
     /\ upc = "wait"
     /\ active = 0
-    /\ flag' = TRUE
+    /\ state' = "unloading"
     /\ upc' = "model"
     /\ UNCHANGED <<permits, active, mActive, freed, expired, ures, pc, shape,
                    cancelled, gone, mstream>>
 
-\* Kronk.Unload: <-ctx.Done() while streams are active.
+\* Kronk.unload: <-ctx.Done() while streams are active. Still modelReady.
 UnloadBusy ==
     /\ upc = "wait"
     /\ active > 0
     /\ expired
     /\ upc' = "idle"
     /\ ures' = "busy"
-    /\ UNCHANGED <<permits, active, mActive, flag, freed, expired, pc, shape,
+    /\ UNCHANGED <<permits, active, mActive, state, freed, expired, pc, shape,
                    cancelled, gone, mstream>>
 
 \* Model.Unload: batchEngine.stop returned, the loop over Model.activeStreams
-\* saw zero, and the native context was freed.
+\* saw zero, and the native context was freed. Kronk records the result
+\* under krn.shutdown. Until then requests and duplicate unloads are refused.
 UnloadFree ==
     /\ upc = "model"
     /\ mActive = 0
     /\ freed' = TRUE
+    /\ state' = "unloaded"
     /\ upc' = "idle"
     /\ ures' = "ok"
-    /\ UNCHANGED <<permits, active, mActive, flag, expired, pc, shape, cancelled,
+    /\ UNCHANGED <<permits, active, mActive, expired, pc, shape, cancelled,
                    gone, mstream>>
 
 \* Model.Unload: <-ctx.Done() in batchEngine.stop (which waits for the batch
 \* loop to exit even when it is idle) or in the loop over
-\* Model.activeStreams.  Model.unloaded goes back to false, but
-\* Kronk.shutdownFlag stays true.
+\* Model.activeStreams. Model.unloaded goes back to false. Kronk records
+\* modelUnloadFailed under krn.shutdown without reopening admission.
 UnloadModelTimeout ==
     /\ upc = "model"
     /\ expired
+    /\ state' = "failed"
     /\ upc' = "idle"
     /\ ures' = "model"
-    /\ UNCHANGED <<permits, active, mActive, flag, freed, expired, pc, shape,
+    /\ UNCHANGED <<permits, active, mActive, freed, expired, pc, shape,
                    cancelled, gone, mstream>>
 
 -----------------------------------------------------------------------------
@@ -435,8 +436,18 @@ QuiescentClean ==
     => permits = 0 /\ active = 0
 
 \* 20.5.3: "Coordinate unload with admission and outstanding work."  Once the
-\* handle is marked unloaded, no request is counted, waiting or admitted.
-NoRequestAfterMarked == flag => Counted = {} /\ permits = 0
+\* handle starts shutdown, no request is counted, waiting or admitted.
+NoRequestAfterMarked == state # "ready" => Counted = {} /\ permits = 0
+
+\* A timeout waiting for requests leaves the handle open; a timeout during
+\* cleanup must not reopen it. A second Unload cannot take over cleanup
+\* or start it again after success.
+ShutdownConsistent ==
+    /\ ures = "busy" /\ upc = "idle" => state = "ready"
+    /\ ures = "model" => state # "ready"
+    /\ (upc = "model") <=> (state = "unloading")
+    /\ freed <=> (state = "unloaded")
+    /\ freed => upc = "idle"
 
 \* 20.5.3: "eviction cannot destroy a context that is still in use."
 NoUseAfterFree == freed => \A r \in Requests : ~NativeWork(r)
@@ -457,14 +468,14 @@ UnloadOkMeansFreed == ures = "ok" => freed
 \* by the model's cleanup of the stream, so native work can outlive it.
 PermitCoversNativeWork == \A r \in Requests : NativeWork(r) => r \in Holders
 
-\* No native work runs for a handle that is marked unloaded.  The second
+\* No native work runs for a handle marked for shutdown. The second
 \* wait, in Model.Unload, is what keeps NoUseAfterFree true.
-NoWorkAfterMarked == flag => \A r \in Requests : ~NativeWork(r)
+NoWorkAfterMarked == state # "ready" => \A r \in Requests : ~NativeWork(r)
 
 \* A failed unload may leave admission closed. If the native context is
 \* still live, the next Unload must be able to start cleanup again (#1302).
 CanRetryUnload ==
-    flag /\ ~freed /\ upc = "idle" => ENABLED (UnloadBegin /\ upc' # "idle")
+    state # "ready" /\ ~freed /\ upc = "idle" => ENABLED (UnloadBegin /\ upc' # "idle")
 
 -----------------------------------------------------------------------------
 (* Liveness.  Checked under Fairness. *)
