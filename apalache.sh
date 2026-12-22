@@ -7,6 +7,7 @@ digest=a756e96af249bf33cd7629667a49472cb26ac8227c48583da139b414834d59df
 archive="apalache-$version.tgz"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/kronk_tla/apalache"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$root/java.sh"
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
 
@@ -16,9 +17,18 @@ verify() {
 
 if [[ ! -f "$cache/$archive" ]] || ! verify "$cache/$archive"; then
   mkdir -p "$cache"
-  gh release download "v$version" -R apalache-mc/apalache -p "$archive" -D "$work"
+  if [[ -n ${GH_TOKEN:-} ]] && command -v gh >/dev/null; then
+    gh release download "v$version" -R apalache-mc/apalache -p "$archive" -D "$work"
+  else
+    curl -fsSL --retry 3 --retry-connrefused -o "$work/$archive" \
+      "https://github.com/apalache-mc/apalache/releases/download/v$version/$archive"
+  fi
   verify "$work/$archive"
   mv "$work/$archive" "$cache/$archive"
+fi
+if [[ ${1:-} == --install ]]; then
+  echo "apalache: verified $version"
+  exit 0
 fi
 tar -xzf "$cache/$archive" -C "$work"
 checker="$work/apalache-$version/bin/apalache-mc"

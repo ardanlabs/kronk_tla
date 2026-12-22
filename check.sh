@@ -85,6 +85,7 @@ if [[ "${1:-}" == "--known" ]]; then
 fi
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$root/java.sh"
 tools_dir="${TLA_TOOLS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/kronk_tla/${TLA_VERSION}}"
 jar="${tools_dir}/tla2tools.jar"
 filter="${1:-}"
@@ -112,6 +113,12 @@ if [[ ! -f "${jar}" ]] || [[ "$(sha256 "${jar}")" != "${TLA_SHA256}" ]]; then
     exit 1
   fi
   mv "${jar}.tmp" "${jar}"
+fi
+
+if [[ $filter == --install ]]; then
+  java -version
+  echo "tla: verified tla2tools.jar $TLA_VERSION"
+  exit 0
 fi
 
 # TLC writes its state files here, never into the repository. For the same

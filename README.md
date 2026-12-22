@@ -153,6 +153,24 @@ intentional limits. They are not bug reports.
 
 ## Running
 
+### Install on macOS
+
+With [Homebrew](https://brew.sh) installed, run:
+
+```shell
+make install
+```
+
+This installs OpenJDK 25 with Homebrew, downloads and verifies the pinned
+TLC and Apalache releases, and prints their versions. Rerunning it reuses
+the cached downloads. Both scripts pick up Homebrew's JDK without changing
+your shell settings. To try both checkers on a small model:
+
+```shell
+./check.sh ResetPCM
+./apalache.sh ResetPCM
+```
+
 ### TLC
 
 Needs Java 11 or later. The script downloads the TLA+ tools jar once, at a
@@ -173,8 +191,9 @@ error, deadlock or different violation cannot stand in for its trace.
 
 ### Apalache
 
-Use Java 25 (as in CI), `shasum`, `tar` and an authenticated GitHub CLI
-(`gh auth login` for the first download). The script verifies the pinned
+Use Java 25 (as in CI), `shasum`, `tar` and `curl`. When `GH_TOKEN` is set
+and `gh` is installed, the script downloads Apalache with `gh` as it does
+in CI. Otherwise it uses `curl` without authentication. It verifies the pinned
 release and caches it in `${XDG_CACHE_HOME:-$HOME/.cache}/kronk_tla/apalache`.
 
 ```shell
