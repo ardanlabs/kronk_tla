@@ -44,6 +44,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # Upstream replaces the jar under the same release tag. Reuse it even
+      # after unrelated runner edits; check.sh verifies every restored jar.
+      - name: Cache TLC
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/kronk_tla/*/tla2tools.jar
+          key: tla2tools-${{ hashFiles('check.sh') }}
+          restore-keys: tla2tools-
+
       - name: Model check
         run: bash check.sh "${{ matrix.spec }}"
 

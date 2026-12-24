@@ -295,10 +295,15 @@ run in ordinary CI alongside the reproduced cases.
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
 
 `DraftSave` covers a working session. Its draft snapshot completes independently
-of request cancellation once the target commits. The System prefix pool still
-uses the request context. `IMCSystemPoolKnown.cfg` retains the separate
-`DraftPaired` trace where cancellation can leave an older draft in a replaced
-entry. This trace needs a Go reproduction before treating it as a Kronk defect.
+of request cancellation once the target commits. The System pool keeps separate
+RAM snapshots of the system prompt, independent of conversation rollback.
+
+`DraftPaired` in `IMCSystemPoolKnown.cfg` reproduced on Kronk `c8252b093` with
+Inkling-2-Mini and DFlash2. Fill one System entry with prompt A, replace it
+with an equal-length prompt B, and cancel after the target commits but before
+the draft write. The next System hit for B restored B's target and A's draft.
+A clean rebuild of B matched the target bytes but produced different draft
+bytes. Both requests answered correctly in this test.
 
 Additional historical findings:
 

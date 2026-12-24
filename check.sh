@@ -14,12 +14,12 @@
 # release, and verified against a pinned checksum. Set TLA_TOOLS_DIR to choose
 # where it is kept.
 #
-# Pin a numbered release, not the "rolling" tag: its jar is replaced on every
-# upstream build, so its checksum does not stay valid.
+# Upstream replaces even the v1.8.0 jar on each master build. Pin the
+# checksum of the build from tlaplus/tlaplus commit a121004b.
 set -euo pipefail
 
 TLA_VERSION="v1.8.0"
-TLA_SHA256="b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7"
+TLA_SHA256="704bd66f31a55be2ae09fa9cda863360711b1bbbb8b24a843911d2e467205cd0"
 TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
 
 # One line per run: directory, module given to TLC, config file.
