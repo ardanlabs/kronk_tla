@@ -13,6 +13,9 @@
 # After reviewing a reported spec against the new code (and changing it where
 # the code changed what it models), write the new commit to kronk.reviewed.
 set -euo pipefail
+# Reserve exit 1 for a completed comparison with drift. A failed command
+# (including a missing input file) must still fail the workflow.
+trap 'exit 2' ERR
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 kronk="${1:?usage: drift.sh <kronk checkout> [ref]}"
@@ -20,6 +23,11 @@ ref="${2:-HEAD}"
 
 base="$(tr -d '[:space:]' <"${root}/kronk.reviewed")"
 head="$(git -C "${kronk}" rev-parse "${ref}")"
+
+if [[ ! -s "${root}/kronk.paths" || ! -r "${root}/kronk.paths" ]]; then
+  echo "drift: kronk.paths is missing, empty or unreadable" >&2
+  exit 2
+fi
 
 if ! git -C "${kronk}" cat-file -e "${base}^{commit}" 2>/dev/null; then
   echo "drift: commit ${base} from kronk.reviewed is not in ${kronk}; fetch full history" >&2

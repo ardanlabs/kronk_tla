@@ -37,32 +37,34 @@ guard against that:
 flags the change. Update the model's steps to match the fix, keep the
 correctness rule in place and rerun the same configuration.
 
-The `Kronk drift` workflow runs `drift.sh` on every push to Kronk's `main`
-and fails when a modelled file changed. To clear it, review each named spec
-against the new code, update it where the code changed what it models, and
-write the new commit to `kronk.reviewed`.
+### Weekly routine
+
+Each push to Kronk's `main` refreshes one `kronk-drift` issue here when
+tracked files differ from `kronk.reviewed`. Drift stays green in CI. The
+workflow edits the issue without posting a comment on each push and closes
+it when the comparison is clean. Comparison and reporting errors still fail CI.
+
+Use these prompts in order when you're ready to work on the models:
+
+1. [Weekly review](.prompt/weekly-review.md): compare all changes since the
+   last review, update the models and verify them before moving `kronk.reviewed`.
+2. [Find bugs](.prompt/find-bugs.md): investigate one uncovered scenario and
+   try to reproduce any counterexample against the same Kronk commit.
+
+To see the outstanding review locally, fetch Kronk's `main` first. The script
+exits 0 for a clean comparison, 1 for drift and 2 for comparison errors.
 
 ```shell
+git -C ../kronk fetch origin main
 ./drift.sh ../kronk origin/main
 ```
 
-### When a check fails
+### When a model check fails
 
-The following failures open an issue in this repository:
-
-| Check         | Runs on                                  | Issue label   |
-| ------------- | ---------------------------------------- | ------------- |
-| `Kronk drift` | every push to Kronk's `main`             | `kronk-drift` |
-| `TLA+` (TLC)  | every push to `main` here (not on a PR)  | `tla-failure` |
-
-There is one open issue per label. A later failing run rewrites its body and
-comments when the report changed; the next passing run closes it.
-`report.sh` does this. Apalache runs independently in the same workflow.
-Its failures turn CI red without opening or updating issues.
-
-Nothing is opened in Kronk automatically. A drift failure says a model needs
-a review, not that Kronk has a defect. A rule that fails after that review is
-reproduced against Kronk first and then filed there by hand.
+TLC failures on pushes to `main` here open a separate `tla-failure` issue.
+`report.sh` comments when the failure report changes and closes the issue on
+the next passing push run. Apalache failures turn CI red without opening or
+updating issues. Nothing opens an issue in Kronk automatically.
 
 ### The trigger in the Kronk repository
 

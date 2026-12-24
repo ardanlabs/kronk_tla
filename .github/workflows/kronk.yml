@@ -22,13 +22,8 @@ concurrency:
 permissions:
   contents: read
 
-# Fails when Kronk's main branch changed a Go file that a spec models since
-# the commit in kronk.reviewed, and names the specs to review. The specs are
-# hand-written from that code, so this is the only signal that one may have
-# gone stale.
-#
-# A failure opens an issue here, labelled kronk-drift, or updates the one
-# already open; the next passing run closes it. See report.sh.
+# Collect changes since kronk.reviewed in one issue for the weekly review.
+# Only a comparison or reporting error should turn this workflow red.
 jobs:
   drift:
     name: Specs against Kronk main
@@ -52,17 +47,24 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # shell: bash turns on pipefail, so a drift report fails the step.
       - name: Compare
+        id: compare
         shell: bash
-        run: bash drift.sh kronk | tee drift.out | tee -a "$GITHUB_STEP_SUMMARY"
+        run: |
+          status=0
+          bash drift.sh kronk >drift.out || status=$?
+          tee -a "$GITHUB_STEP_SUMMARY" <drift.out
+          case "$status" in
+            0) echo 'review=false' >>"$GITHUB_OUTPUT" ;;
+            1) echo 'review=true' >>"$GITHUB_OUTPUT" ;;
+            *) exit "$status" ;;
+          esac
 
       - name: Open or update the issue
-        if: failure()
+        if: steps.compare.outputs.review == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           base="$(tr -d '[:space:]' <kronk.reviewed)"
           head="$(git -C kronk rev-parse HEAD)"
@@ -75,13 +77,13 @@ jobs:
             echo
             echo "Changes: https://github.com/ardanlabs/kronk/compare/${base}...${head}"
             echo
-            echo "To clear this, review each named spec against the new code, update it where the code changed what it models, and write the new commit to \`kronk.reviewed\`. This issue closes itself when the check passes."
+            echo "Follow the [weekly review](https://github.com/${GITHUB_REPOSITORY}/blob/main/.prompt/weekly-review.md) before advancing \`kronk.reviewed\`. This issue closes automatically when no changes remain to review."
           } >issue.md
           bash report.sh open kronk-drift "Kronk changed code that the specs model" issue.md
 
       - name: Close the issue
+        if: steps.compare.outputs.review == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: bash report.sh close kronk-drift
