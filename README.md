@@ -173,8 +173,11 @@ your shell settings. To try both checkers on a small model:
 
 ### TLC
 
-Needs Java 11 or later. The script downloads the TLA+ tools jar once, at a
-pinned version, and verifies its checksum.
+Needs Java 11 or later. Upstream replaces the JAR under the same release
+tag. `check.sh` downloads the tested `tla2tools.jar` from [this repository's
+releases](https://github.com/ardanlabs/kronk_tla/releases) and checks its
+SHA-256 on every run, including cache hits. Local installs and CI use the
+same build.
 
 ```shell
 ./check.sh                  # every ordinary config
@@ -188,6 +191,20 @@ TLC stops at the first violation in a run. `--known` runs each enabled
 rule on its own and checks the violation name and TLC exit status. If a
 rule now holds, review it and promote it to an ordinary check. A parse
 error, deadlock or different violation cannot stand in for its trace.
+
+#### Upgrading TLC
+
+1. Download the JAR from [TLA+ Tools](https://github.com/tlaplus/tlaplus/releases).
+   Compare `shasum -a 256 tla2tools.jar` with the release asset's SHA-256.
+   Read `X-Git-Revision` from `unzip -p tla2tools.jar META-INF/MANIFEST.MF`.
+2. Set `TLA_VERSION` in `check.sh` to `tlc-` followed by the first 12 characters
+   of that revision. Update `TLA_SHA256` alongside it. Set `TLA_TOOLS_DIR` to
+   the absolute directory containing the candidate JAR and run `./check.sh`
+   and `./check.sh --known` before publishing.
+3. Create a new GitHub release here with that tag and the unmodified JAR.
+   Include the full upstream revision, license and checksum. Never replace an
+   old asset. Verify a fresh download with `TLA_TOOLS_DIR="$(mktemp -d)" ./check.sh --install`
+   before merging the pin. To roll back, restore both previous values.
 
 ### Apalache
 

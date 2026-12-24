@@ -14,13 +14,13 @@
 # release, and verified against a pinned checksum. Set TLA_TOOLS_DIR to choose
 # where it is kept.
 #
-# Upstream replaces even the v1.8.0 jar on each master build. Pin the
-# checksum of the build from tlaplus/tlaplus commit a121004b.
+# Upstream rebuilds v1.8.0 in place. Each release here preserves one
+# tested jar, tagged by its upstream Git revision. See README for upgrades.
 set -euo pipefail
 
-TLA_VERSION="v1.8.0"
+TLA_VERSION="tlc-a121004b223a"
 TLA_SHA256="704bd66f31a55be2ae09fa9cda863360711b1bbbb8b24a843911d2e467205cd0"
-TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
+TLA_URL="https://github.com/ardanlabs/kronk_tla/releases/download/${TLA_VERSION}/tla2tools.jar"
 
 # One line per run: directory, module given to TLC, config file.
 RUNS=(
