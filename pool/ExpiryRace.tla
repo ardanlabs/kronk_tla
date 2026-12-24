@@ -24,7 +24,7 @@ Initial == Init /\ phase = "load"
 LoadOne ==
     /\ phase = "load" /\ pc[Reader] # "have"
     /\ Start(Reader, K) \/ ClientStep(Reader)
-    /\ pc'[Reader] \notin {"release", "failed"}
+    /\ pc'[Reader] \notin {"discard", "failed"}
     /\ UNCHANGED phase
 
 \* pool.go: GetExisting takes no lifecycleMu. At 119s of a 120s TTL,
@@ -37,7 +37,7 @@ CheckRead ==
 
 \* Neither the clock nor CASExpiresAt changes the physical node's owner.
 KeepNode ==
-    UNCHANGED <<live, zombie, tickets, reserved, items, pending, rejected, active,
+    UNCHANGED <<live, zombie, tickets, reserved, loading, items, pending, rejected, active,
                 evState, evErr, pc, key, victim, watch, stale, lastErr, retried, leader, shut, spc>>
 
 \* Crossing 120s hides the node without queuing Pool.eviction.
@@ -49,22 +49,33 @@ Expire ==
 \* The CAS can succeed on either side of 120s: the deadline is unchanged.
 \* deleteNodeFromMap then keeps the refreshed node, so done stays open.
 Refresh ==
-    /\ phase \in {"checked", "expired"} /\ phase' = "fresh"
+    /\ phase \in {"checked", "expired"} /\ phase' = "refreshed"
     /\ cache' = cache \cup {K}
     /\ KeepNode
 
 \* acquire.go: Acquire checks GetEntry, then snapshots the ticket before
-\* GetIfPresent. Refresh may race either lookup. Stop at a hit or wait.
+\* GetIfPresent. Refresh may race either lookup or a prior timer wake.
 Acquire ==
-    /\ phase \in {"expired", "fresh"}
+    /\ phase \in {"expired", "refreshed", "fresh"}
     /\ \/ Start(Caller, K) \/ Join(Caller) \/ Begin(Caller)
-       \/ Snapshot(Caller) \/ Look(Caller)
+       \/ Snapshot(Caller) \/ Look(Caller) \/ Complete(Caller) \/ Recheck(Caller)
     /\ UNCHANGED phase
 
-Step == LoadOne \/ CheckRead \/ Expire \/ Refresh \/ Acquire
+\* Time advances independently of whether the pool armed the ticker.
+\* A refresh cannot close the ticket. Allow one tick after the CAS before
+\* checking the wait; this is 10ms, well before maxEvictionWait (60s).
+NextTick ==
+    /\ phase \in {"expired", "refreshed"}
+    /\ Tick(Caller)
+    /\ phase' = IF phase = "expired" THEN "expired" ELSE "fresh"
 
-\* Do not flag a transient wait for maintenance. After refresh a waiter
-\* has no eviction to wake it; Go bounds this wait by maxEvictionWait
-\* (60s, ErrServerBusy), shorter than the remaining TTL in this example.
-FreshWait == phase = "fresh" => WatchedTicketIsLeaving
+Done == pc[Caller] = "have" /\ UNCHANGED <<vars, phase>>
+
+Step == LoadOne \/ CheckRead \/ Expire \/ Refresh \/ Acquire \/ NextTick \/ Done
+
+\* Neither a second load nor an error can stand in for the refreshed hit.
+FreshWait ==
+    /\ phase = "fresh" => WatchedTicketIsLeaving
+    /\ pc[Caller] \notin {"reserve", "failed"} /\ lastErr[Caller] = "none"
+    /\ pc[Caller] = "have" => K \in cache /\ ~stale[Caller]
 =============================================================================

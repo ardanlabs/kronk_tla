@@ -10,11 +10,15 @@
 (* each action names the Go code it stands for.  When that code changes,   *)
 (* change the action with it.                                              *)
 (*                                                                         *)
-(* Left out on purpose: which idle entry the policy prefers (any idle      *)
-(* entry may be chosen), GPU devices (one budget), wall-clock timeouts     *)
-(* (the 60 second maxEvictionWait among them; the liveness rules check     *)
-(* that it is never needed), and a caller that stops waiting for a shared  *)
-(* load.                                                                   *)
+(* Model Kronk handles: Ready and UnloadIfIdle, no direct external Unload.  *)
+(* Fold Ready into the lookup: only eviction closes admission here. A     *)
+(* racing eviction can win before the lookup or retire the result before  *)
+(* admission. Count active use from the admission lock through release,    *)
+(* including the permit wait.                                              *)
+(* Left out: caller cancellation, overlapping Shutdown calls, deadline     *)
+(* errors, the 64-attempt bound, GPU placement and LRU order. Use one RAM  *)
+(* budget, no foreign reservations and a snapshot of idle candidates.      *)
+(* ExpiryRace separates the TTL miss from physical removal.                *)
 (*                                                                         *)
 (* Run:  the command is at the top of PoolEngine.cfg and PoolEngineLive.cfg *)
 (***************************************************************************)
@@ -32,6 +36,8 @@ CONSTANTS
     \* @type: Str -> Int;
     Size,                \* Size[k]: planned footprint of key k
     \* @type: Bool;
+    TTL,                 \* positive TTL enables the ticket recheck timer
+    \* @type: Bool;
     NativeUnloadCanFail, \* TRUE: model.Unload may fail after admission closes
     \* @type: Str;
     NoClient
@@ -39,6 +45,7 @@ CONSTANTS
 ASSUME /\ MaxItems \in Nat \ {0}
        /\ Budget \in Nat
        /\ Size \in [Keys -> 1..Budget]   \* checkRequestFitsBudget rejects the rest
+       /\ TTL \in BOOLEAN
        /\ NativeUnloadCanFail \in BOOLEAN
        /\ NoClient \notin Clients
 
@@ -53,17 +60,19 @@ VARIABLES
     tickets,   \* keys that have an entry in Pool.tickets
     \* @type: Set(Str);
     reserved,  \* the resource manager's reservations
+    \* @type: Set(Str);
+    loading,   \* Pool.loading: reserved through validation, not yet published
     \* @type: Int;
     items,     \* Pool.itemsInPool
     \* @type: Int;
     pending,   \* Pool.pendingLoads, including rejected handles awaiting cleanup
     \* @type: Set(Str);
-    rejected,  \* unpublished handles that failed validation
+    rejected,  \* validation failures and private late loads during shutdown
     \* @type: Str -> Int;
     active,    \* active[k]: ActiveStreams of the handle for k
     \* @type: Str -> Str;
     evState,   \* evState[k]: progress of the eviction callback for k
-    \* @type: Str -> Bool;
+    \* @type: Str -> Str;
     evErr,     \* Pool.evictionErrs
     \* @type: Str -> Str;
     pc,        \* pc[c]: where client c is
@@ -74,14 +83,14 @@ VARIABLES
     \* @type: Str -> Str;
     watch,     \* watch[c]: the poolTicket c took a snapshot of.  "none": there
                \* was no ticket; "open": its done channel is open; "released":
-               \* closed by releaseTicket; "failed": closed with an error by
+               \* closed by releaseTicket; "busy" or "failed": closed by
                \* restoreAfterFailedEviction, which gives the key a new ticket
     \* @type: Str -> Bool;
-    stale,     \* stale[c]: c holds a handle that has since been unloaded
+    stale,     \* stale[c]: c holds a handle that has since closed admission
     \* @type: Str -> Str;
     lastErr,   \* error awaiting broadcast or returned to the caller
     \* @type: Set(Str);
-    retried,   \* callers on their second DoChan; shared stays true for them
+    retried,   \* callers on their second DoChan
     \* @type: Str -> Str;
     leader,    \* leader[k]: the client running the shared load for k
     \* @type: Bool;
@@ -89,19 +98,19 @@ VARIABLES
     \* @type: Str;
     spc        \* where Shutdown is
 
-vars == <<cache, live, zombie, tickets, reserved, items, pending, rejected, active,
+vars == <<cache, live, zombie, tickets, reserved, loading, items, pending, rejected, active,
           evState, evErr, pc, key, victim, watch, stale, lastErr, retried, leader, shut, spc>>
 
-poolVars == <<cache, live, zombie, tickets, reserved, items, pending, rejected, evState, evErr>>
+poolVars == <<cache, live, zombie, tickets, reserved, loading, items, pending, rejected, evState, evErr>>
 
 \* Count Size[k] units for each reserved key, including unpublished loads.
 Used == BagCardinality([k \in reserved |-> Size[k]])
 
 \* Pool.loads counts leaders between beginLoad and deferred finishLoad.
 \* Only the budget eviction path already holds a slot (hasSlot in Go).
-HoldingSlot == {"budget", "budgetpick", "budgetinv", "budgetwait", "loading", "store", "release"}
+HoldingSlot == {"budget", "budgetpick", "budgetinv", "budgetwait", "loading", "store"}
 Loading == HoldingSlot \cup {"cleanup", "snap", "look", "prewait", "reserve",
-                            "pick", "evinv", "evwait", "reject"}
+                            "pick", "evinv", "evwait", "discard"}
 InFlight == {c \in Clients : pc[c] \in Loading}
 Acquiring == Loading \cup {"sf", "wait", "begin", "result", "failed", "check"}
 
@@ -113,16 +122,17 @@ TypeOK ==
     /\ zombie \subseteq Keys
     /\ tickets \subseteq Keys
     /\ reserved \subseteq Keys
+    /\ loading \subseteq Keys
     /\ items \in Int
     /\ pending \in Nat
     /\ rejected \subseteq Keys
     /\ active \in [Keys -> Nat]
-    /\ evState \in [Keys -> {"none", "queued", "unloaded"}]
-    /\ evErr \in [Keys -> BOOLEAN]
+    /\ evState \in [Keys -> {"none", "queued", "unloading", "unloaded"}]
+    /\ evErr \in [Keys -> {"none", "busy", "failed"}]
     /\ pc \in [Clients -> Acquiring \cup {"idle", "have", "using"}]
     /\ key \in [Clients -> Keys]
     /\ victim \in [Clients -> Keys]
-    /\ watch \in [Clients -> {"none", "open", "released", "failed"}]
+    /\ watch \in [Clients -> {"none", "open", "released", "busy", "failed"}]
     /\ stale \in [Clients -> BOOLEAN]
     /\ lastErr \in [Clients -> Errors]
     /\ retried \subseteq Clients
@@ -136,12 +146,13 @@ Init ==
     /\ zombie = {}
     /\ tickets = {}
     /\ reserved = {}
+    /\ loading = {}
     /\ items = 0
     /\ pending = 0
     /\ rejected = {}
     /\ active = [k \in Keys |-> 0]
     /\ evState = [k \in Keys |-> "none"]
-    /\ evErr = [k \in Keys |-> FALSE]
+    /\ evErr = [k \in Keys |-> "none"]
     /\ pc = [c \in Clients |-> "idle"]
     /\ key \in [Clients -> Keys]
     /\ victim = key
@@ -168,22 +179,25 @@ Complete(c) ==
     IN  /\ pc[c] \in {"result", "failed"}
         /\ pc' = [x \in Clients |->
                      IF x \notin group THEN pc[x]
-                     ELSE IF pc[c] = "failed" THEN "idle"
-                     ELSE IF waiters # {} \/ x \in retried THEN "check" ELSE "have"]
-        \* Waiters receive the leader's handle, even if it retired before broadcast.
+                     ELSE IF pc[c] = "failed" THEN "idle" ELSE "check"]
+        \* Track the original handle so a return without rechecking is detectable.
         /\ stale' = [x \in Clients |-> IF x \in group THEN stale[c] ELSE stale[x]]
         /\ lastErr' = [x \in Clients |-> IF x \in group THEN lastErr[c] ELSE lastErr[x]]
         /\ retried' = IF pc[c] = "failed" THEN retried \ group ELSE retried
         /\ leader' = [leader EXCEPT ![k] = NoClient]
         /\ UNCHANGED <<poolVars, active, key, victim, watch, shut, spc>>
 
-\* Each shared caller independently reads the current entry, not the
-\* flight's handle. A miss retries DoChan once, without repeating Start.
+\* Every caller, even a lone leader, checks shutdown and GetEntryQuietly.
+\* A miss or a closed entry retries DoChan once, without repeating Start.
 Recheck(c) ==
     /\ pc[c] = "check"
     \* A hit replaces the result with entry.Value. A miss discards it.
     /\ stale' = [stale EXCEPT ![c] = FALSE]
-    /\ IF key[c] \in cache
+    /\ IF shut
+       THEN /\ pc' = [pc EXCEPT ![c] = "idle"]
+            /\ retried' = retried \ {c}
+            /\ lastErr' = [lastErr EXCEPT ![c] = "closed"]
+       ELSE IF key[c] \in cache \ zombie
        THEN /\ pc' = [pc EXCEPT ![c] = "have"]
             /\ retried' = retried \ {c}
             /\ UNCHANGED lastErr
@@ -196,8 +210,8 @@ Recheck(c) ==
             /\ UNCHANGED lastErr
     /\ UNCHANGED <<poolVars, active, key, victim, watch, leader, shut, spc>>
 
-\* The handle for k is marked unloaded.  Every caller that was given it but
-\* has not been admitted yet now holds a handle that refuses work.
+\* Admission closes before native cleanup. Every caller that was given the
+\* handle but has not been admitted yet now holds a handle that refuses work.
 MarkStale(k) ==
     stale' = [x \in Clients |->
                 IF key[x] = k /\ pc[x] \in {"result", "check", "have"} THEN TRUE ELSE stale[x]]
@@ -228,7 +242,7 @@ Start(c, k) ==
     /\ victim' = [victim EXCEPT ![c] = k]
     /\ lastErr' = [lastErr EXCEPT ![c] = "none"]
     /\ stale' = [stale EXCEPT ![c] = FALSE]
-    /\ pc' = [pc EXCEPT ![c] = IF k \in cache THEN "have" ELSE "sf"]
+    /\ pc' = [pc EXCEPT ![c] = IF k \in cache \ zombie THEN "have" ELSE "sf"]
     /\ UNCHANGED <<poolVars, active, watch, retried, leader, shut, spc>>
 
 \* loadGroup.DoChan: become the leader or wait for the load in flight.
@@ -253,15 +267,16 @@ Begin(c) ==
 \* returns the reservation and the item slot. Failure leaves both for retry.
 Cleanup(c) ==
     LET k == key[c]
-    IN  /\ pc[c] = "cleanup" /\ k \in rejected
+    IN  /\ pc[c] \in {"cleanup", "discard"} /\ k \in rejected
         /\ \/ /\ rejected' = rejected \ {k}
               /\ live' = [live EXCEPT ![k] = @ - 1]
               /\ reserved' = reserved \ {k}
               /\ pending' = pending - 1
-              /\ pc' = [pc EXCEPT ![c] = "snap"]
-              /\ UNCHANGED <<lastErr, watch>>
+              /\ IF pc[c] = "discard" THEN Fail(c, "load")
+                 ELSE /\ pc' = [pc EXCEPT ![c] = "snap"]
+                      /\ UNCHANGED <<lastErr, watch>>
            \/ Fail(c, "load") /\ UNCHANGED <<rejected, live, reserved, pending>>
-        /\ UNCHANGED <<cache, zombie, tickets, items, active, evState, evErr,
+        /\ UNCHANGED <<cache, zombie, tickets, loading, items, active, evState, evErr,
                        key, victim, stale, retried, leader, shut, spc>>
 
 \* The loop in the shared load, first half: c.ticket(key).
@@ -271,28 +286,33 @@ Snapshot(c) ==
     /\ pc' = [pc EXCEPT ![c] = "look"]
     /\ UNCHANGED <<poolVars, active, key, victim, stale, lastErr, retried, leader, shut, spc>>
 
-\* The loop in the shared load, second half: the cache lookup.  A miss with
-\* a ticket means the previous handle is still being evicted.
+\* Only the leader retires a closed hit. Use the same InvalidateSync as
+\* for a cap victim (victim[c] still equals key[c]); wait before reserving.
 Look(c) ==
     /\ pc[c] = "look"
     /\ IF key[c] \in cache
-       THEN /\ pc' = [pc EXCEPT ![c] = "result"]
+       THEN /\ pc' = [pc EXCEPT ![c] = IF key[c] \in zombie THEN "evinv" ELSE "result"]
             /\ watch' = [watch EXCEPT ![c] = "none"]
        ELSE /\ pc' = [pc EXCEPT ![c] = IF watch[c] = "none" THEN "reserve" ELSE "prewait"]
             /\ UNCHANGED watch
     /\ UNCHANGED <<poolVars, active, key, victim, stale, lastErr, retried, leader, shut, spc>>
 
-\* The select in the shared load: the ticket's done channel or the end of
-\* the pool.  Go picks either case when both are ready.
-PreWait(c) ==
-    /\ pc[c] = "prewait"
-    /\ \/ /\ watch[c] # "open"
-          /\ IF shut THEN Fail(c, "closed")
-             ELSE /\ pc' = [pc EXCEPT ![c] = "snap"]
-                  /\ watch' = [watch EXCEPT ![c] = "none"]
-                  /\ UNCHANGED lastErr
-       \/ shut /\ Fail(c, "closed")
+\* Both t.done and the 10ms ticker recheck loadsCtx before looping.
+Resume(c) ==
+    /\ IF shut THEN Fail(c, "closed")
+       ELSE /\ pc' = [pc EXCEPT ![c] = "snap"]
+            /\ watch' = [watch EXCEPT ![c] = "none"]
+            /\ UNCHANGED lastErr
     /\ UNCHANGED <<poolVars, active, key, victim, stale, retried, leader, shut, spc>>
+
+\* Without a positive TTL, passage of time alone cannot wake this select.
+Tick(c) ==
+    /\ pc[c] = "prewait"
+    /\ IF TTL THEN Resume(c) ELSE UNCHANGED vars
+
+PreWait(c) ==
+    \/ pc[c] = "prewait" /\ (watch[c] # "open" \/ shut) /\ Resume(c)
+    \/ Tick(c)
 
 \* Deferred releaseSlot on a failed reserveWithEviction.
 ReserveFailed(c, err) ==
@@ -308,21 +328,31 @@ TryReserveSlot(c) ==
             /\ UNCHANGED pending
        ELSE /\ pending' = pending + 1
             /\ pc' = [pc EXCEPT ![c] = "budget"]
-    /\ UNCHANGED <<cache, live, zombie, tickets, reserved, items, rejected, active,
+    /\ UNCHANGED <<cache, live, zombie, tickets, reserved, loading, items, rejected, active,
                    evState, evErr, key, victim, watch, stale, lastErr, retried, leader, shut, spc>>
 
-\* evictOneIdle up to the call of InvalidateSync: pick an idle entry.
+\* evictOneIdle rechecks capacity before invalidating. ReclaimCandidate
+\* prefers the smallest single fit; otherwise abstract the coldest member
+\* of a feasible group by any idle candidate. No eviction if all fall short.
 PickVictim(c) ==
     LET idle == {v \in cache \ {key[c]} : active[v] = 0}
+        deficit == Used + Size[key[c]] - Budget
+        fit == {v \in idle : Size[v] >= deficit}
+        choices == IF deficit <= 0 \/ fit = {} THEN idle
+                   ELSE {v \in fit : \A w \in fit : Size[v] <= Size[w]}
+        cap == pc[c] = "pick"
     IN  /\ pc[c] \in {"pick", "budgetpick"}
-        /\ IF idle = {}
+        /\ IF (IF cap THEN items + pending < MaxItems ELSE deficit <= 0)
+           THEN /\ pc' = [pc EXCEPT ![c] = IF cap THEN "reserve" ELSE "budget"]
+                /\ UNCHANGED <<pending, lastErr, watch, victim>>
+           ELSE IF idle = {} \/ BagCardinality([v \in idle |-> Size[v]]) < deficit
            THEN /\ ReserveFailed(c, "busy")
                 /\ UNCHANGED victim
-           ELSE \E v \in idle :
+           ELSE \E v \in choices :
                   /\ victim' = [victim EXCEPT ![c] = v]
                   /\ pc' = [pc EXCEPT ![c] = IF @ = "budgetpick" THEN "budgetinv" ELSE "evinv"]
                   /\ UNCHANGED <<pending, lastErr, watch>>
-        /\ UNCHANGED <<cache, live, zombie, tickets, reserved, items, rejected, active,
+        /\ UNCHANGED <<cache, live, zombie, tickets, reserved, loading, items, rejected, active,
                        evState, evErr, key, stale, retried, leader, shut, spc>>
 
 \* A budget miss keeps the slot across eviction and the next attempt.
@@ -331,13 +361,14 @@ Reserve(c) ==
     IN  /\ pc[c] = "budget"
         /\ IF k \in reserved
            THEN /\ ReserveFailed(c, "duplicate")      \* resman.ErrDuplicateKey
-                /\ UNCHANGED <<victim, reserved>>
+                /\ UNCHANGED <<victim, reserved, loading>>
            ELSE IF Used + Size[k] <= Budget
            THEN /\ reserved' = reserved \cup {k}
+                /\ loading' = loading \cup {k}
                 /\ pc' = [pc EXCEPT ![c] = "loading"]
                 /\ UNCHANGED <<pending, victim, lastErr, watch>>
            ELSE /\ pc' = [pc EXCEPT ![c] = "budgetpick"]
-                /\ UNCHANGED <<pending, victim, lastErr, watch, reserved>>
+                /\ UNCHANGED <<pending, victim, lastErr, watch, reserved, loading>>
         /\ UNCHANGED <<cache, live, zombie, tickets, items, rejected, active, evState,
                        evErr, key, stale, retried, leader, shut, spc>>
 
@@ -349,7 +380,7 @@ EvictInvalidate(c) ==
     LET v == victim[c]
         held == pc[c] = "budgetinv"
     IN  /\ pc[c] \in {"evinv", "budgetinv"}
-        /\ evErr' = [evErr EXCEPT ![v] = FALSE]
+        /\ evErr' = [evErr EXCEPT ![v] = "none"]
         /\ IF v \in cache THEN Remove(v) ELSE UNCHANGED <<cache, evState>>
         /\ IF v \in tickets
            THEN /\ watch' = [watch EXCEPT ![c] = "open"]
@@ -358,7 +389,7 @@ EvictInvalidate(c) ==
            ELSE /\ watch' = [watch EXCEPT ![c] = "none"]
                 /\ pc' = [pc EXCEPT ![c] = IF held THEN "budget" ELSE "reserve"]
                 /\ victim' = [victim EXCEPT ![c] = key[c]]
-        /\ UNCHANGED <<live, zombie, tickets, reserved, items, pending, rejected, active,
+        /\ UNCHANGED <<live, zombie, tickets, reserved, loading, items, pending, rejected, active,
                        key, stale, lastErr, retried, leader, shut, spc>>
 
 \* The select in InvalidateSync: the ticket's done channel or the load
@@ -370,69 +401,56 @@ EvictWait(c) ==
           /\ pc' = [pc EXCEPT ![c] = IF @ = "budgetwait" THEN "budget" ELSE "reserve"]
           /\ watch' = [watch EXCEPT ![c] = "none"]
           /\ UNCHANGED <<pending, lastErr>>
+       \/ watch[c] = "busy" /\ ReserveFailed(c, "busy")
        \/ watch[c] = "failed" /\ ReserveFailed(c, "evict")
        \/ shut /\ ReserveFailed(c, "closed")
-    /\ UNCHANGED <<cache, live, zombie, tickets, reserved, items, rejected, active,
+    /\ UNCHANGED <<cache, live, zombie, tickets, reserved, loading, items, rejected, active,
                    evState, evErr, key, stale, retried, leader, shut, spc>>
 
-\* On failure, loader.Load's reservation is returned before releaseSlot
-\* can take ticketsMu. Other loads can reserve the freed budget meanwhile.
+\* On failure the loading record, reservation and slot go together under
+\* ticketsMu, just as they did when the reservation was recorded.
 Load(c) ==
     LET k == key[c]
     IN  /\ pc[c] = "loading"
         /\ \/ /\ live' = [live EXCEPT ![k] = @ + 1]
               /\ pc' = [pc EXCEPT ![c] = "store"]
-              /\ UNCHANGED reserved
+              /\ UNCHANGED <<reserved, loading, pending, lastErr, watch>>
            \/ /\ reserved' = reserved \ {k}
-              /\ pc' = [pc EXCEPT ![c] = "release"]
+              /\ loading' = loading \ {k}
+              /\ pending' = pending - 1
+              /\ Fail(c, "load")
               /\ UNCHANGED live
-        /\ UNCHANGED <<cache, zombie, tickets, items, pending, rejected, active, evState,
-                       evErr, key, victim, watch, stale, lastErr, retried, leader, shut, spc>>
+        /\ UNCHANGED <<cache, zombie, tickets, items, rejected, active, evState,
+                       evErr, key, victim, stale, retried, leader, shut, spc>>
 
-ReleaseSlot(c) ==
-    /\ pc[c] = "release"
-    /\ pending' = pending - 1
-    /\ Fail(c, "load")
-    /\ UNCHANGED <<cache, live, zombie, tickets, reserved, items, rejected, active,
-                   evState, evErr, key, victim, stale, retried, leader, shut, spc>>
-
-\* Validate failed. Until unloadRejected returns the handle is private to
-\* this flight. An unload error retains it, its budget and its slot. This
-\* retryable loader error need not mark a published handle as a zombie.
+\* Move the private handle from loading to rejected before unloadRejected.
 ValidationFailed(c) ==
     LET k == key[c]
     IN  /\ pc[c] = "store"
-        /\ Fail(c, "load")
-        /\ \/ /\ live' = [live EXCEPT ![k] = @ - 1]
-              /\ reserved' = reserved \ {k}
-              /\ pending' = pending - 1
-              /\ UNCHANGED rejected
-           \/ /\ rejected' = rejected \cup {k}
-              /\ UNCHANGED <<live, reserved, pending>>
-        /\ UNCHANGED <<cache, zombie, tickets, items, active, evState, evErr,
-                       key, victim, stale, retried, leader, shut, spc>>
+        /\ loading' = loading \ {k}
+        /\ rejected' = rejected \cup {k}
+        /\ pc' = [pc EXCEPT ![c] = "discard"]
+        /\ UNCHANGED <<cache, live, zombie, tickets, reserved, items, pending, active, evState,
+                       evErr, key, victim, watch, stale, lastErr, retried, leader, shut, spc>>
 
-\* storeLoaded, one section under lifecycleMu and ticketsMu: a new ticket,
-\* cache.Set and transfer from pending to items. The flight remains open.
+\* storeLoaded under lifecycleMu and ticketsMu: publish or leave the late
+\* load private, with its pending slot and reservation, for shutdown cleanup.
 Store(c) ==
     LET k == key[c]
     IN  /\ pc[c] = "store"
-        /\ tickets' = tickets \cup {k}
-        /\ cache' = cache \cup {k}
-        /\ items' = items + 1
-        /\ pending' = pending - 1
-        /\ pc' = [pc EXCEPT ![c] = IF shut THEN "reject" ELSE "result"]
-        /\ UNCHANGED <<live, zombie, reserved, rejected, active, evState, evErr,
-                       key, victim, watch, stale, lastErr, retried, leader, shut, spc>>
-
-\* A handle stored after shutdown began is invalidated and never returned.
-Reject(c) ==
-    LET k == key[c]
-    IN  /\ pc[c] = "reject"
-        /\ IF k \in cache THEN Remove(k) ELSE UNCHANGED <<cache, evState>>
-        /\ Fail(c, "closed")
-        /\ UNCHANGED <<live, zombie, tickets, reserved, items, pending, rejected, active,
-                       evErr, key, victim, stale, retried, leader, shut, spc>>
+        /\ loading' = loading \ {k}
+        /\ IF shut
+           THEN /\ rejected' = rejected \cup {k}
+                /\ Fail(c, "closed")
+                /\ UNCHANGED <<cache, tickets, items, pending>>
+           ELSE /\ tickets' = tickets \cup {k}
+                /\ cache' = cache \cup {k}
+                /\ items' = items + 1
+                /\ pending' = pending - 1
+                /\ pc' = [pc EXCEPT ![c] = "result"]
+                /\ UNCHANGED <<rejected, lastErr, watch>>
+        /\ UNCHANGED <<live, zombie, reserved, active, evState, evErr,
+                       key, victim, stale, retried, leader, shut, spc>>
 
 \* acquireAdmission: an unloaded handle refuses, a loaded one counts the caller.
 Admit(c) ==
@@ -459,8 +477,8 @@ Release(c) ==
 Invalidate(k) ==
     /\ k \in cache
     /\ Remove(k)
-    /\ evErr' = [evErr EXCEPT ![k] = FALSE]
-    /\ UNCHANGED <<live, zombie, tickets, reserved, items, pending, rejected, active,
+    /\ evErr' = [evErr EXCEPT ![k] = "none"]
+    /\ UNCHANGED <<live, zombie, tickets, reserved, loading, items, pending, rejected, active,
                    pc, key, victim, watch, stale, lastErr, retried, leader, shut, spc>>
 
 \* The cache holds more than MaximumSize entries and drops one of its choice.
@@ -468,36 +486,44 @@ Overflow(k) ==
     /\ Cardinality(cache) > MaxItems
     /\ k \in cache
     /\ Remove(k)
-    /\ UNCHANGED <<live, zombie, tickets, reserved, items, pending, rejected, active,
+    /\ UNCHANGED <<live, zombie, tickets, reserved, loading, items, pending, rejected, active,
                    evErr, pc, key, victim, watch, stale, lastErr, retried, leader, shut, spc>>
 
 \* restoreAfterFailedEviction, one section under ticketsMu: the entry goes
 \* back into the cache, the error is recorded, and the old ticket is closed
 \* with the error while a new one takes its place with the same reservation.
-Restore(k) ==
+Restore(k, err) ==
     /\ cache' = cache \cup {k}
-    /\ evErr' = [evErr EXCEPT ![k] = TRUE]
+    /\ evErr' = [evErr EXCEPT ![k] = err]
     /\ evState' = [evState EXCEPT ![k] = "none"]
-    /\ IF k \in tickets THEN CloseTicket(k, "failed") ELSE UNCHANGED watch
+    /\ IF k \in tickets THEN CloseTicket(k, err) ELSE UNCHANGED watch
 
-\* Kronk.Unload closes admission once active use drains. modelUnloadFailed
-\* still refuses work but permits a later eviction to retry native cleanup.
+\* Kronk.UnloadIfIdle checks active use and closes admission under one
+\* lock. Include the callback's earlier busy refusal in the same branch.
 EvictRun(k) ==
     /\ evState[k] = "queued"
     /\ IF active[k] > 0
-       THEN Restore(k) /\ UNCHANGED <<live, zombie, stale>>
-       ELSE \/ /\ live' = [live EXCEPT ![k] = @ - 1]
-               /\ zombie' = zombie \ {k}
-               /\ MarkStale(k)
-               /\ evState' = [evState EXCEPT ![k] = "unloaded"]
-               /\ UNCHANGED <<cache, evErr, watch>>
-            \/ /\ NativeUnloadCanFail
-               /\ zombie' = zombie \cup {k}
-               /\ MarkStale(k)
-               /\ Restore(k)
-               /\ UNCHANGED live
-    /\ UNCHANGED <<tickets, reserved, items, pending, rejected, active, pc, key,
+       THEN Restore(k, "busy") /\ UNCHANGED stale
+       ELSE /\ MarkStale(k)
+            /\ evState' = [evState EXCEPT ![k] = "unloading"]
+            /\ UNCHANGED <<cache, evErr, watch>>
+    /\ UNCHANGED <<live, zombie, tickets, reserved, loading, items, pending, rejected, active, pc, key,
                    victim, lastErr, retried, leader, shut, spc>>
+
+\* A failed native cleanup leaves admission closed. The restored handle
+\* retains its reservation and can be evicted again, not served by Acquire.
+EvictFinish(k) ==
+    /\ evState[k] = "unloading"
+    /\ \/ /\ live' = [live EXCEPT ![k] = @ - 1]
+          /\ zombie' = zombie \ {k}
+          /\ evState' = [evState EXCEPT ![k] = "unloaded"]
+          /\ UNCHANGED <<cache, evErr, watch>>
+       \/ /\ NativeUnloadCanFail
+          /\ zombie' = zombie \cup {k}
+          /\ Restore(k, "failed")
+          /\ UNCHANGED live
+    /\ UNCHANGED <<tickets, reserved, loading, items, pending, rejected, active, pc, key,
+                   victim, stale, lastErr, retried, leader, shut, spc>>
 
 \* The eviction callback: releaseTicket, one section under ticketsMu.  The
 \* reservation, the item count, the ticket and the key's eviction error go
@@ -508,11 +534,11 @@ EvictRelease(k) ==
        THEN /\ tickets' = tickets \ {k}
             /\ reserved' = reserved \ {k}
             /\ items' = items - 1
-            /\ evErr' = [evErr EXCEPT ![k] = FALSE]
+            /\ evErr' = [evErr EXCEPT ![k] = "none"]
             /\ CloseTicket(k, "released")
        ELSE UNCHANGED <<tickets, reserved, items, evErr, watch>>
     /\ evState' = [evState EXCEPT ![k] = "none"]
-    /\ UNCHANGED <<cache, live, zombie, pending, rejected, active, pc, key, victim,
+    /\ UNCHANGED <<cache, live, zombie, loading, pending, rejected, active, pc, key, victim,
                    stale, lastErr, retried, leader, shut, spc>>
 
 -----------------------------------------------------------------------------
@@ -525,45 +551,49 @@ RemoveAll ==
 ShutdownBegin ==
     /\ spc \in {"run", "err"}
     /\ shut' = TRUE
-    /\ evErr' = [k \in Keys |-> FALSE]
+    /\ evErr' = [k \in Keys |-> "none"]
     /\ RemoveAll
     /\ spc' = "loads"
-    /\ UNCHANGED <<live, zombie, tickets, reserved, items, pending, rejected, active,
+    /\ UNCHANGED <<live, zombie, tickets, reserved, loading, items, pending, rejected, active,
                    pc, key, victim, watch, stale, lastErr, retried, leader>>
 
-\* Shutdown: after loads.Wait, invalidate again and retry rejected handles.
+\* The cleanup worker waits for loads even if the caller stops waiting.
 \* No new load can inspect or change them; model the serialized sweep by
 \* choosing which unloads succeed. A later Shutdown can retry the rest.
 ShutdownLoadsDone ==
     /\ spc = "loads"
     /\ InFlight = {}
-    /\ RemoveAll
     /\ \E cleaned \in SUBSET rejected :
          /\ rejected' = rejected \ cleaned
          /\ live' = [k \in Keys |-> IF k \in cleaned THEN live[k] - 1 ELSE live[k]]
          /\ reserved' = reserved \ cleaned
          /\ pending' = pending - Cardinality(cleaned)
          /\ spc' = IF cleaned = rejected THEN "items" ELSE "err"
-    /\ UNCHANGED <<zombie, tickets, items, active, evErr, pc, key, victim, watch,
+    /\ UNCHANGED <<cache, zombie, tickets, loading, items, active, evState, evErr, pc, key, victim, watch,
                    stale, lastErr, retried, leader, shut>>
 
-\* Shutdown: the final loop over itemsInPool.
+\* retryIdleEvictions retries busy restorations when idle. Only a native
+\* failure ends the drain with an error. The callback checks idle again.
+RetryIdle(k) ==
+    /\ spc = "items" /\ evErr[k] = "busy" /\ active[k] = 0
+    /\ Invalidate(k)
+
 ShutdownDrain ==
     /\ spc = "items"
     /\ \/ items <= 0 /\ spc' = "ok"
-       \/ items > 0 /\ (\E k \in Keys : evErr[k]) /\ spc' = "err"
+       \/ items > 0 /\ (\E k \in Keys : evErr[k] = "failed") /\ spc' = "err"
     /\ UNCHANGED <<poolVars, active, pc, key, victim, watch, stale, lastErr, retried, leader, shut>>
 
 -----------------------------------------------------------------------------
 ClientStep(c) ==
     \/ Join(c) \/ Begin(c) \/ Cleanup(c) \/ Snapshot(c) \/ Look(c) \/ PreWait(c)
     \/ TryReserveSlot(c) \/ Reserve(c) \/ PickVictim(c) \/ EvictInvalidate(c) \/ EvictWait(c)
-    \/ Load(c) \/ ReleaseSlot(c) \/ ValidationFailed(c) \/ Store(c) \/ Reject(c) \/ Complete(c)
+    \/ Load(c) \/ ValidationFailed(c) \/ Store(c) \/ Complete(c)
     \/ Recheck(c) \/ Admit(c) \/ Release(c)
 
-CallbackStep(k) == EvictRun(k) \/ EvictRelease(k)
+CallbackStep(k) == EvictRun(k) \/ EvictFinish(k) \/ EvictRelease(k)
 
-ShutdownStep == ShutdownLoadsDone \/ ShutdownDrain
+ShutdownStep == ShutdownLoadsDone \/ ShutdownDrain \/ \E k \in Keys : RetryIdle(k)
 
 Next ==
     \/ \E c \in Clients : ClientStep(c) \/ \E k \in Keys : Start(c, k)
@@ -620,7 +650,8 @@ NoOrphanReservation ==
 
 \* 20.5.3: active use keeps the context alive.
 NoUseAfterUnload ==
-    \A c \in Clients : pc[c] = "using" => live[key[c]] > 0 /\ key[c] \notin zombie
+    \A c \in Clients : pc[c] = "using" =>
+        live[key[c]] > 0 /\ key[c] \notin zombie /\ evState[key[c]] # "unloading"
 
 \* 20.5.2: "publish only a fully initialized, validated handle."
 CacheHoldsLiveHandles == \A k \in cache : live[k] > 0 /\ evState[k] = "none"
@@ -636,8 +667,27 @@ SlotsAccounted ==
     /\ rejected \cap tickets = {}
     /\ \A k \in rejected : live[k] > 0 /\ k \in reserved /\ k \notin cache
 
-\* A lookup never returns a handle that can no longer serve a request.
+\* StatusSnapshot under ticketsMu: every reservation has exactly one
+\* owner, and a reserved load remains visible through validation.
+LoadingAccounted ==
+    /\ loading = {key[c] : c \in {w \in Clients : pc[w] \in {"loading", "store"}}}
+    /\ loading \cap (tickets \cup rejected) = {}
+    /\ reserved = loading \cup tickets \cup rejected
+
+\* Raw cache visibility, including GetExisting, not the Acquire contract.
 NoZombieInCache == cache \cap zombie = {}
+
+\* Neither the leader nor the caller can take a closed cache hit. Shutdown
+\* bars new publication and final delivery, not restoration for cleanup.
+\* Test the instant of the readiness check; the handle is not a lease.
+AcquireReadyStep ==
+    /\ shut => tickets' \subseteq tickets
+    /\ \A c \in Clients :
+        /\ pc[c] = "look" /\ pc'[c] = "result" => key[c] \in cache \ zombie
+        /\ pc[c] # "have" /\ pc'[c] = "have" =>
+             ~shut /\ key'[c] \in cache \ zombie /\ ~stale'[c] /\ live[key'[c]] > 0
+
+AcquireReady == [][AcquireReadyStep]_vars
 
 \* Acquire never fails with an internal bookkeeping error.
 NoDuplicateKeyError == \A c \in Clients : lastErr[c] # "duplicate"

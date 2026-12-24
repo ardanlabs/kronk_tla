@@ -54,6 +54,7 @@ Rules ==
     /\ StagedAdvancePreservesAnchor
     /\ NoUnusableLeftover
     /\ RollbackPaired
+    /\ StagedRollbackOwned
     /\ NoDuplicateIdentity
     /\ StoredComplete
     /\ next + Cardinality({j \in Jobs : WillCreate(j)}) <= MaxContent

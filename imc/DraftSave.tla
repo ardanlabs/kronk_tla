@@ -77,13 +77,14 @@ Cancel ==
     /\ cancelled' = TRUE
     /\ UNCHANGED <<vars, live, draft, saved>>
 
-\* snapshotDraftCheckpoint and imcPublishSession. Prepare and the deferred
-\* Reset both check ctx.Err() before changing length (imc_checkpoint.go).
-\* Otherwise commit the live draft, or reset if no checkpoint is ready.
-\* finishStartSlot publishes on target success alone.
+\* finishStartSlot passes context.WithoutCancel(job.ctx) to the working
+\* session's snapshotDraftCheckpoint. Even after Cancel, either commit the
+\* live draft or clear the store (unavailable state, short extract or other
+\* failure runs the deferred Reset). The batch loop holds the reservation
+\* through imcPublishSession, so no reader can see the intermediate bytes.
 PublishPair ==
     /\ Publish(J)
-    /\ draft' = IF cancelled THEN draft ELSE live
+    /\ draft' \in {0, live}
     /\ UNCHANGED <<live, saved, cancelled>>
 
 \* A cancelled request releases its reservation without saving. On successful
@@ -111,7 +112,8 @@ Transition ==
           \/ ~cancelled /\ GenDone(J) /\ job'[J].pc = "saving"
        /\ UNCHANGED <<live, draft, saved, cancelled>>
 
-\* Target-only saves are valid. StoredComplete checks target presence, not
-\* whether the optional companion was taken at the same prefix.
+\* A retry may see the published checkpoint even if the cancelled request
+\* never saved it. Both RAM and storage permit a target-only checkpoint.
+PublishedPair == Visible(S) => draft = 0 \/ draft = ses[S].dig
 SavedPair == saved = 0 \/ saved = store[1].cont
 =============================================================================

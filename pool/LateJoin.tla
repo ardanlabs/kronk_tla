@@ -41,17 +41,20 @@ Publish ==
     /\ Store(First)
     /\ phase' = "published"
 
-\* pool.go: releaseTicket closes done. Let InvalidateSync return as soon
-\* as this happens, before Second can even start its cache lookup.
+\* First may finish before invalidation; in that case its result is not
+\* a lease. Otherwise pause its final lookup until InvalidateSync returns.
 Retire ==
-    /\ phase = "published"
-    /\ \/ (Invalidate(K) \/ EvictRun(K)) /\ UNCHANGED phase
-       \/ EvictRelease(K) /\ phase' = "retired"
+    \/ /\ phase = "published"
+       /\ \/ Recheck(First) /\ UNCHANGED phase
+          \/ Invalidate(K) /\ phase' = IF pc[First] = "have" THEN "early" ELSE "pending"
+    \/ /\ phase \in {"early", "pending"}
+       /\ \/ (EvictRun(K) \/ EvictFinish(K)) /\ UNCHANGED phase
+          \/ EvictRelease(K) /\ phase' = IF phase = "early" THEN "delivered" ELSE "retired"
 
 \* x/sync v0.25.0 singleflight.Group.DoChan joins until doCall removes
 \* the flight. If Complete wins, Second can instead load a replacement.
 LateAcquire ==
-    /\ phase = "retired"
+    /\ phase \in {"delivered", "retired"}
     /\ \/ Start(Second, K)
        \/ \E c \in Clients : Recheck(c) \/ Advance(c) \/ Store(c)
     /\ UNCHANGED phase
@@ -60,12 +63,15 @@ Broadcast ==
     /\ \E c \in Clients : Complete(c)
     /\ UNCHANGED phase
 
-Step == ColdLoad \/ Publish \/ Retire \/ LateAcquire \/ Broadcast
+Done == (\A c \in Clients : pc[c] = "have") /\ UNCHANGED <<vars, phase>>
 
-\* This is not a lease requirement for First. Only Second started after
-\* retirement. First can load a replacement while Second still holds the
-\* original result, so check the handle Second returns as well as the key.
-NoRetiredResult == pc[Second] = "have" => live[K] > 0 /\ ~stale[Second]
+Step == ColdLoad \/ Publish \/ Retire \/ LateAcquire \/ Broadcast \/ Done
+
+\* Check the handle as well as the key: another caller may have loaded a
+\* replacement. Even a lone First must recheck after the old flight ends.
+NoRetiredResult ==
+    /\ pc[Second] = "have" => live[K] > 0 /\ ~stale[Second]
+    /\ phase = "retired" /\ pc[First] = "have" => live[K] > 0 /\ ~stale[First]
 
 \* With no second invalidation or load error, the retry must suffice.
 NoUnexpectedError == \A c \in Clients : lastErr[c] = "none"

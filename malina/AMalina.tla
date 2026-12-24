@@ -37,6 +37,8 @@ IndInv ==
     /\ CapacityRespected
     /\ PermitsMatchHolders
     /\ CounterMatchesCounted
+    /\ NoAdmissionAfterClose
+    /\ EvictionSparesActiveWork
     /\ QuiescentClean
     /\ OneWorkerPerRequest
     /\ CancelledWaiterNotRun

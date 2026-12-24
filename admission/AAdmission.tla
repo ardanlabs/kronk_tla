@@ -1,13 +1,9 @@
 ---------------------------- MODULE AAdmission ----------------------------
 EXTENDS Admission
 
-\* A request identity cannot be reused until its model stream finishes.
-\* Only cancellation can let the wrapper leave a running stream behind
-\* when neither the caller nor the processor panics.
+\* Even a failed forwarder must drain source before it releases admission.
 StreamLifetime ==
-    \A r \in Requests :
-        /\ mstream[r] => pc[r] \notin {"enter", "wait", "run"}
-        /\ mstream[r] /\ ~cancelled[r] => pc[r] \in {"stream", "blocked"}
+    \A r \in Requests : mstream[r] => pc[r] \in {"stream", "blocked", "drain"}
 
 \* Check that these facts hold initially and survive every Next step,
 \* then check all the configured safety rules from any such state.

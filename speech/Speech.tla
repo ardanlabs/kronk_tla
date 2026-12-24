@@ -4,8 +4,8 @@
 (* sdk/kronk/model/speech_engine.go (speechEngine.run, processLoop, step,  *)
 (* finish, shutdown, stoppedErr, stop, free), its caller Model.Speech in   *)
 (* speech.go (beginActiveOperation and endActiveOperation around run) and  *)
-(* the speech part of Model.Unload in model.go (m.speech.stop(ctx); on an  *)
-(* error unloaded.Store(false); the wait for activeStreams; then           *)
+(* the speech part of Model.Unload in model.go (m.speech.stop(ctx);       *)
+(* drain.Wait for activeStreams with admission still closed; then          *)
 (* m.speech.free()).  Kronk.Speech (sdk/kronk/speech.go) holds an          *)
 (* admission permit around Model.Speech through nonStreaming, so the       *)
 (* permit is given back when run returns; Admission.tla covers the permit. *)
@@ -48,7 +48,7 @@
 (* A step of a slot (speechEngine.step: prepare and execution.Step) is     *)
 (* two actions, Check (which starts it) and StepEnd, so that cancellation, *)
 (* stop and the caller's claim can fall inside the native call.           *)
-(* SpeechOutput.tla also splits output read from error classification.    *)
+(* SpeechOutput.tla also splits output read from fatal shutdown.           *)
 (*                                                                         *)
 (* Left out on purpose: audio, voices, the adapters and what a step        *)
 (* computes (a step either needs another round, finishes, fails, or fails  *)
@@ -302,13 +302,18 @@ RunSubmitDone(c) ==
     /\ UNCHANGED <<cancelled, how, streams, jobVars, accepting, stopErr, queue,
                    loopVars, unloadVars>>
 
+\* run checks ctx.Err() after either receive. Collapse that last check into
+\* the receive: only this caller can see the result, and cancellation can
+\* happen before or after that check. It cannot change StepResult.Fatal.
+ReturnResult(c) == Return(c, IF cancelled[c] THEN "cancel" ELSE "result")
+
 \* run: the select over job.resultCh and ctx.Done.  On ctx.Done the caller
 \* tries job.claimed.CompareAndSwap(false, true): if it wins it returns
 \* ctx.Err(); if it loses it waits on resultCh alone.
 RunWait(c) ==
     /\ pc[c] = "wait"
     /\ \/ /\ sends[c] > 0
-          /\ Return(c, "result")
+          /\ ReturnResult(c)
           /\ UNCHANGED claimer
        \/ /\ cancelled[c]
           /\ claimer[c] = "none"
@@ -325,7 +330,7 @@ RunWait(c) ==
 RunWaitResult(c) ==
     /\ pc[c] = "waitRes"
     /\ sends[c] > 0
-    /\ Return(c, "result")
+    /\ ReturnResult(c)
     /\ UNCHANGED <<cancelled, streams, jobVars, admVars, loopVars, unloadVars>>
 
 \* The deferred endActiveOperation.  The Kronk permit goes back right after.
@@ -466,10 +471,11 @@ Idle ==
 -----------------------------------------------------------------------------
 (* Model.Unload, as far as the speech runtime is concerned. *)
 
-\* unloaded.CompareAndSwap(false, true).  A failed Unload may be tried again.
+\* unloadMu.TryLock, check unloadComplete, unloaded.Store(true). A concurrent
+\* call returns busy, a completed one returns nil; neither changes state.
+\* Only cleanup is retried, never admission.
 UnloadMark ==
     /\ upc \in {"idle", "failed"}
-    /\ ~unloaded
     /\ unloaded' = TRUE
     /\ upc' = "stop"
     /\ UNCHANGED <<callVars, jobVars, admVars, loopVars, freed>>
@@ -488,15 +494,13 @@ StopDone ==
     /\ upc' = "streams"
     /\ UNCHANGED <<callVars, jobVars, admVars, loopVars, unloaded, freed>>
 
-\* speechEngine.stop: the select sees ctx.Done and returns ctx.Err();
-\* Unload stores unloaded = false and returns the error.  (When doneCh is
-\* closed too, select picks either.)
+\* speechEngine.stop: the select sees ctx.Done (even if doneCh is also
+\* closed). Unload unlocks but leaves unloaded set.
 StopTimeout ==
     /\ UnloadCanTimeOut
     /\ upc = "stopWait"
-    /\ unloaded' = FALSE
     /\ upc' = "failed"
-    /\ UNCHANGED <<callVars, jobVars, admVars, loopVars, freed>>
+    /\ UNCHANGED <<callVars, jobVars, admVars, loopVars, unloaded, freed>>
 
 \* The loop over activeStreams.Load() sees zero.
 StreamsDrained ==
@@ -505,14 +509,13 @@ StreamsDrained ==
     /\ upc' = "free"
     /\ UNCHANGED <<callVars, jobVars, admVars, loopVars, unloaded, freed>>
 
-\* The same loop sees ctx.Done first: unloaded.Store(false), return.
+\* drain.Wait sees ctx.Done while waiting for active streams.
 StreamsTimeout ==
     /\ UnloadCanTimeOut
     /\ upc = "streams"
     /\ streams > 0
-    /\ unloaded' = FALSE
     /\ upc' = "failed"
-    /\ UNCHANGED <<callVars, jobVars, admVars, loopVars, freed>>
+    /\ UNCHANGED <<callVars, jobVars, admVars, loopVars, unloaded, freed>>
 
 \* m.speech.free(); m.speech = nil.
 UnloadFree ==
@@ -616,11 +619,12 @@ NoUseAfterFree ==
 
 \* Rule 5.  20.5.3: "Check the backend's shutdown contract before reusing a
 \* handle."  A model that is not marked unloaded runs its speech engine,
-\* unless a native failure shut the engine down.  This does not hold: an
-\* Unload whose context ends after the engine was told to stop clears the
-\* mark.  SpeechKnown.cfg lists it.
+\* unless a native failure shut the engine down.
 LoadedMeansRunning ==
     ~unloaded => accepting \/ stopErr \in {"fatal", "reset"}
+
+\* Losing the stop or drain race leaves a closed but retryable handle.
+CanRetryUnload == upc = "failed" => unloaded /\ ~freed /\ ENABLED UnloadMark
 
 -----------------------------------------------------------------------------
 (* Liveness.  Checked under Fairness. *)

@@ -24,6 +24,7 @@ IndInv ==
     /\ zombie \in SUBSET Keys
     /\ tickets \in SUBSET Keys
     /\ reserved \in SUBSET Keys
+    /\ loading \in SUBSET Keys
     /\ rejected \in SUBSET Keys
     /\ retried \in SUBSET Clients
     /\ TypeOK
@@ -38,17 +39,22 @@ IndInv ==
     /\ CacheHoldsLiveHandles
     /\ CapRespected
     /\ SlotsAccounted
+    /\ LoadingAccounted
+    /\ NoUseAfterUnload
+    /\ \A c \in Clients : pc[c] = "have" /\ ~stale[c] =>
+         key[c] \notin zombie /\ (key[c] \in cache \/ evState[key[c]] = "queued")
     /\ \A k \in Keys :
         LET loads == {c \in Clients : key[c] = k /\ pc[c] \in {"loading", "store"}}
             users == {c \in Clients : key[c] = k /\ pc[c] = "using"}
         IN  /\ active[k] = Cardinality(users)
+            /\ active[k] > 0 => k \in tickets
             \* Exactly one owner: a load, a rejected handle or a ticket.
             /\ Cardinality(loads) + (IF k \in tickets THEN 1 ELSE 0)
                  + (IF k \in rejected THEN 1 ELSE 0)
                  = (IF k \in reserved THEN 1 ELSE 0)
             /\ (k \in cache \/ evState[k] # "none") => k \in tickets
             \* Load creates the handle; unload destroys it before release.
-            /\ live[k] = IF k \in cache \/ k \in rejected \/ evState[k] = "queued"
+            /\ live[k] = IF k \in cache \/ k \in rejected \/ evState[k] \in {"queued", "unloading"}
                             \/ (\E c \in loads : pc[c] = "store")
                          THEN 1 ELSE 0
 =============================================================================

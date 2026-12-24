@@ -31,6 +31,7 @@ RUNS=(
   "pool ExpiryRace ExpiryRace.cfg"
   "admission MCAdmission Admission.cfg"
   "admission MCAdmission AdmissionLive.cfg"
+  "admission MCAdmission AdmissionLiveDrain.cfg"
   "admission MCAdmission InterruptedUnload.cfg"
   "imc MCIMCPublication IMCPublication.cfg"
   "imc MCIMCPublication IMCPublicationLive.cfg"
@@ -62,17 +63,15 @@ RUNS=(
   "lifecycle MCLifecycle LifecycleLive.cfg"
 )
 
-# The same, for the configs of rules the code is known to break.
+# Historical model traces include intentional limits and unconfirmed bugs.
 KNOWN=(
   "pool MCPoolEngine PoolEngineKnown.cfg"
-  "admission MCAdmission AdmissionKnown.cfg"
   "imcsystem MCIMCSystemPool IMCSystemPoolKnown.cfg"
   "batch MCBatchEngine BatchEngineKnown.cfg"
   "batchseq MCBatchSeq BatchSeqKnown.cfg"
   "bucky MCBucky BuckyKnown.cfg"
   "bucky MCBuckyStream BuckyStreamKnown.cfg"
   "malina MCMalina MalinaKnown.cfg"
-  "speech MCSpeech SpeechKnown.cfg"
   "lifecycle MCLifecycle LifecycleKnown.cfg"
 )
 

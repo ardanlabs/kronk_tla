@@ -4,7 +4,7 @@
 (* generations, the hand-off of a request to one of the worker goroutines, *)
 (* cancellation, a native failure that poisons the handle, and Unload.     *)
 (* The code is sdk/malina/malina.go (submit, request.cancel, worker,       *)
-(* start, poison, Unload, unloadBackend) and, in                           *)
+(* start, poison, unload, UnloadIfIdle, unloadBackend) and, in             *)
 (* sdk/malina/model/model.go, what Generate, Stop and Unload of one native *)
 (* context promise to the worker (runGeneration, withGeneration).  Manual  *)
 (* section 20.8.2 states the rules; the invariants at the end of this file *)
@@ -18,17 +18,17 @@
 (*                                                                         *)
 (* How this differs from Bucky.tla and admission: the native contexts      *)
 (* belong to worker goroutines, not to callers, so a caller hands its      *)
-(* request over and waits; the count of active calls is advisory (Unload   *)
-(* does not wait for it: it cancels running work and waits for the         *)
-(* workers); and an Unload whose context ends leaves the cleanup running.  *)
+(* request over and waits. Direct Unload cancels running work and waits    *)
+(* for the workers. Pool eviction uses UnloadIfIdle, which serializes its  *)
+(* final active check with admission. A timeout leaves cleanup running.    *)
 (*                                                                         *)
 (* Left out of this base model: images, progress and what a generation     *)
 (* computes; wall-clock time (a timeout is an action that may happen at    *)
 (* any moment it is armed); Init (one mutex section, the same shape as     *)
 (* bucky.Init in Bucky.tla); the failure path of NewWithContext (one       *)
 (* goroutine); other handles and the standalone Upscaler; and the pool     *)
-(* engine, which is the subject of pool: of it only the read of            *)
-(* ActiveStreams before Unload is here.  A request identity is reused only *)
+(* engine, except for the callback's idle read and UnloadIfIdle call.      *)
+(* A request identity is reused only                                       *)
 (* after the worker that took its previous use has let go of it.           *)
 (*                                                                         *)
 (* The process-wide nativeGate (model.go) is a FIFO weighted semaphore: a  *)
@@ -41,8 +41,8 @@
 (* but not those of other handles.                                         *)
 (*                                                                         *)
 (* Two separate checks extend this handle, not the base runs:              *)
-(*   CachedMalina.tla checks a same-ID pool lookup after worker cleanup    *)
-(*   following a native failure, without any eviction or failed Unload.    *)
+(*   CachedMalina.tla checks same-ID pool lookups after native failures    *)
+(*   and after an eviction restores a handle on timeout.                   *)
 (*   CallbackGate.tla checks request completion when a synchronous SDK     *)
 (*   progress callback unloads a different, idle Upscaler through the      *)
 (*   same gate. It does not assume that callback can return.               *)
@@ -109,16 +109,18 @@ VARIABLES
     \* @type: Str;
     ures,       \* what the last Unload returned
     \* @type: Bool;
-    sawIdle,    \* the pool read ActiveStreams() = 0 and has not called Unload yet
+    sawIdle,    \* the pool read ActiveStreams() = 0 and has not called UnloadIfIdle yet
     \* What has gone wrong so far; the rules below say these stay FALSE.
     \* @type: Bool;
-    struck,     \* an Unload that followed an idle read ended admitted work
+    admittedClosed, \* submit committed admission after shutdown
+    \* @type: Bool;
+    struck,     \* an UnloadIfIdle ended admitted work
     \* @type: Bool;
     resent      \* a second result was sent to one request
 
 vars == <<closed, poisoned, admit, active, pc, cancelled, rstart, rstop, slot,
           wpc, wreq, bstop, dirty, unloaded, doneClosed, upc, uexp,
-          ures, sawIdle, struck, resent>>
+          ures, sawIdle, admittedClosed, struck, resent>>
 
 \* Requests that own an admission permit.
 Holders == {r \in Requests : pc[r] \in {"count", "send", "wait", "block", "dec", "rel"}}
@@ -163,6 +165,7 @@ TypeOK ==
     /\ uexp \in BOOLEAN
     /\ ures \in {"none", "ok", "ctx"}
     /\ sawIdle \in BOOLEAN
+    /\ admittedClosed \in BOOLEAN
     /\ struck \in BOOLEAN
     /\ resent \in BOOLEAN
 
@@ -188,10 +191,11 @@ Init ==
     /\ uexp = FALSE
     /\ ures = "none"
     /\ sawIdle = FALSE
+    /\ admittedClosed = FALSE
     /\ struck = FALSE
     /\ resent = FALSE
 
-handleVars == <<closed, poisoned, bstop, doneClosed, upc, uexp, ures, sawIdle, struck>>
+handleVars == <<closed, poisoned, bstop, doneClosed, upc, uexp, ures, sawIdle, admittedClosed, struck>>
 workerVars == <<wpc, wreq, dirty, unloaded, resent>>
 reqFlags == <<rstart, rstop, slot>>
 
@@ -260,12 +264,20 @@ AdmitClosed(r) ==
     /\ Return(r)
     /\ UNCHANGED <<handleVars, workerVars, reqFlags, admit, active>>
 
-\* submit: m.active.Add(1).
+\* submit commits under m.mu, the same lock used by unload and poison.
+\* Losing this race returns ErrClosed with only the permit to release.
 Count(r) ==
     /\ pc[r] = "count"
-    /\ active' = active + 1
-    /\ pc' = [pc EXCEPT ![r] = "send"]
-    /\ UNCHANGED <<handleVars, workerVars, reqFlags, admit, cancelled>>
+    /\ IF closed
+       THEN /\ pc' = [pc EXCEPT ![r] = "rel"]
+            /\ cancelled' = [cancelled EXCEPT ![r] = FALSE]
+            /\ UNCHANGED <<active, admittedClosed>>
+       ELSE /\ active' = active + 1
+            /\ admittedClosed' = (admittedClosed \/ closed)
+            /\ pc' = [pc EXCEPT ![r] = "send"]
+            /\ UNCHANGED cancelled
+    /\ UNCHANGED <<closed, poisoned, bstop, doneClosed, upc, uexp, ures,
+                   sawIdle, struck, workerVars, reqFlags, admit>>
 
 \* submit, the second select: m.jobs <- &r, which is also the receive in
 \* worker.  The channel has no buffer: the request goes to a worker that is
@@ -372,11 +384,13 @@ WStart(w) ==
 
 \* worker: r.run(b) returns, which is Model.Generate, Detail or
 \* GenerateVideo on the worker's context.
-\*   "ok"      the generation finished.
+\*   "ok"      success or a non-terminal error (e.g. invalid parameters).
 \*   "ctx"     the request's context is done: runGeneration asked the native
 \*             code to cancel, waited for it to return, and reset the
 \*             context (sd.CancelReset).
-\*   "closed"  the same, because Model.Stop was called.
+\*   "closed"  the same, because Model.Stop was called. For a live caller
+\*             worker replaces context.Canceled with closedError, which
+\*             includes ErrPoisoned if another worker poisoned the handle.
 \*   "native"  the native code failed (ErrNativeGeneration).  Also after a
 \*             cancel: a failure to clear the progress callback joins
 \*             ErrNativeGeneration whatever else happened.
@@ -393,7 +407,10 @@ WRunEnd(w) ==
     /\ \E out \in {"ok", "ctx", "closed", "native"} :
           /\ out = "ctx" => cancelled[wreq[w]]
           /\ out = "closed" => bstop[w]
-          /\ wpc' = [wpc EXCEPT ![w] = IF out = "native" THEN "post" ELSE "send"]
+          /\ wpc' = [wpc EXCEPT ![w] =
+                CASE out = "native" -> "post"
+                  [] out = "closed" /\ ~cancelled[wreq[w]] /\ poisoned -> "psend"
+                  [] OTHER -> "send"]
           /\ IF out \in {"ctx", "closed"} /\ ResetCanFail
              THEN \E d \in BOOLEAN : dirty' = [dirty EXCEPT ![w] = @ \/ d]
              ELSE UNCHANGED dirty
@@ -409,7 +426,7 @@ WPoison(w) ==
     /\ closed' = TRUE
     /\ bstop' = IF closed THEN bstop ELSE [v \in Workers |-> TRUE]
     /\ wpc' = [wpc EXCEPT ![w] = "psend"]
-    /\ UNCHANGED <<doneClosed, upc, uexp, ures, sawIdle, struck, wreq,
+    /\ UNCHANGED <<doneClosed, upc, uexp, ures, sawIdle, admittedClosed, struck, wreq,
                    dirty, unloaded, resent, reqFlags, admit, active, pc,
                    cancelled>>
 
@@ -433,7 +450,7 @@ WUnload(w) ==
     /\ bstop' = [bstop EXCEPT ![w] = TRUE]
     /\ wpc' = [wpc EXCEPT ![w] = "exited"]
     /\ UNCHANGED <<closed, poisoned, doneClosed, upc, uexp, ures, sawIdle,
-                   struck, wreq, dirty, resent, reqFlags, admit, active,
+                   admittedClosed, struck, wreq, dirty, resent, reqFlags, admit, active,
                    pc, cancelled>>
 
 \* The goroutine started by NewWithContext: m.workers.Wait() returns and
@@ -442,7 +459,7 @@ DoneClose ==
     /\ ~doneClosed
     /\ \A w \in Workers : wpc[w] = "exited"
     /\ doneClosed' = TRUE
-    /\ UNCHANGED <<closed, poisoned, bstop, upc, uexp, ures, sawIdle, struck,
+    /\ UNCHANGED <<closed, poisoned, bstop, upc, uexp, ures, sawIdle, admittedClosed, struck,
                    workerVars, reqFlags, admit, active, pc, cancelled>>
 
 -----------------------------------------------------------------------------
@@ -455,21 +472,31 @@ EvictRead ==
     /\ ~sawIdle
     /\ active = 0
     /\ sawIdle' = TRUE
-    /\ UNCHANGED <<closed, poisoned, bstop, doneClosed, upc, uexp, ures, struck,
+    /\ UNCHANGED <<closed, poisoned, bstop, doneClosed, upc, uexp, ures, admittedClosed, struck,
                    workerVars, reqFlags, admit, active, pc, cancelled>>
 
-\* Malina.Unload, the section of m.mu: unless the handle is closed already,
-\* mark it closed, call Stop on every context and close m.stop.  Unload does
-\* not look at m.active.
+\* UnloadIfIdle: a caller committed since EvictRead. Return (false, nil)
+\* without stopping the workers. The pool translates this to ErrModelInUse.
+EvictBusy ==
+    /\ upc = "idle"
+    /\ sawIdle
+    /\ active # 0
+    /\ sawIdle' = FALSE
+    /\ UNCHANGED <<closed, poisoned, bstop, doneClosed, upc, uexp, ures, admittedClosed, struck,
+                   workerVars, reqFlags, admit, active, pc, cancelled>>
+
+\* Malina.unload under m.mu: the pool must recheck active before closing.
+\* Direct Unload (no EvictRead) deliberately stops even active work.
 UnloadCall ==
     /\ upc = "idle"
+    /\ ~sawIdle \/ active = 0
     /\ closed' = TRUE
     /\ bstop' = IF closed THEN bstop ELSE [v \in Workers |-> TRUE]
     /\ struck' = (struck \/ (~closed /\ sawIdle /\ Unfinished # {}))
     /\ sawIdle' = FALSE
     /\ upc' = "wait"
     /\ uexp' = FALSE
-    /\ UNCHANGED <<poisoned, doneClosed, ures, workerVars, reqFlags, admit,
+    /\ UNCHANGED <<poisoned, doneClosed, ures, admittedClosed, workerVars, reqFlags, admit,
                    active, pc, cancelled>>
 
 \* The environment: the context given to Unload is done.
@@ -478,7 +505,7 @@ UnloadDeadline ==
     /\ ~uexp
     /\ uexp' = TRUE
     /\ UNCHANGED <<closed, poisoned, bstop, doneClosed, upc, ures, sawIdle,
-                   struck, workerVars, reqFlags, admit, active, pc, cancelled>>
+                   admittedClosed, struck, workerVars, reqFlags, admit, active, pc, cancelled>>
 
 \* Malina.Unload, the select: <-m.done.
 UnloadDone ==
@@ -486,7 +513,7 @@ UnloadDone ==
     /\ doneClosed
     /\ upc' = "idle"
     /\ ures' = "ok"
-    /\ UNCHANGED <<closed, poisoned, bstop, doneClosed, uexp, sawIdle, struck,
+    /\ UNCHANGED <<closed, poisoned, bstop, doneClosed, uexp, sawIdle, admittedClosed, struck,
                    workerVars, reqFlags, admit, active, pc, cancelled>>
 
 \* Malina.Unload, the select: <-ctx.Done().  The workers go on.
@@ -495,7 +522,7 @@ UnloadTimeout ==
     /\ uexp
     /\ upc' = "idle"
     /\ ures' = "ctx"
-    /\ UNCHANGED <<closed, poisoned, bstop, doneClosed, uexp, sawIdle, struck,
+    /\ UNCHANGED <<closed, poisoned, bstop, doneClosed, uexp, sawIdle, admittedClosed, struck,
                    workerVars, reqFlags, admit, active, pc, cancelled>>
 
 -----------------------------------------------------------------------------
@@ -507,13 +534,16 @@ RequestStep(r) ==
 
 WorkerStep(w) == WStop(w) \/ WStart(w) \/ WRunEnd(w) \/ WPoison(w) \/ WSend(w) \/ WUnload(w)
 
-Next ==
+HandleStep ==
     \/ \E r \in Requests :
           \/ Call(r) \/ RequestStep(r) \/ Cancel(r)
           \/ \E w \in Workers : Handoff(r, w)
     \/ \E w \in Workers : WorkerStep(w)
     \/ DoneClose
-    \/ EvictRead \/ UnloadCall \/ UnloadDeadline \/ UnloadDone \/ UnloadTimeout
+
+Next ==
+    \/ HandleStep
+    \/ EvictRead \/ EvictBusy \/ UnloadCall \/ UnloadDeadline \/ UnloadDone \/ UnloadTimeout
 
 \* Code that has started keeps running, timers that are armed fire (the
 \* admission timeout is always positive: validateConfig), and a native
@@ -528,6 +558,7 @@ Fairness ==
     /\ \A r \in Requests : SF_vars(\E w \in Workers : Handoff(r, w))
     /\ \A w \in Workers : WF_vars(WorkerStep(w))
     /\ WF_vars(DoneClose)
+    /\ WF_vars(sawIdle /\ (EvictBusy \/ UnloadCall))
     /\ WF_vars(UnloadDone \/ UnloadTimeout)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -540,6 +571,7 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 CapacityRespected == Cardinality(Holders) <= Capacity
 PermitsMatchHolders == admit = Cardinality(Holders)
 CounterMatchesCounted == active = Cardinality(Counted)
+NoAdmissionAfterClose == ~admittedClosed
 QuiescentClean ==
     (\A r \in Requests : pc[r] \in {"idle", "check", "admit"}) => admit = 0 /\ active = 0
 
@@ -587,20 +619,14 @@ DoneMeansUnloaded == doneClosed => \A w \in Workers : unloaded[w]
 \* success.
 UnloadOkMeansFreed == ures = "ok" => doneClosed
 
------------------------------------------------------------------------------
-(* Rules the code is known to break; MalinaKnown.cfg lists them. *)
-
 \* 20.5.2: "Recheck active use before unloading, including on explicit
-\* invalidation."  eviction.go: "Unload performs the authoritative final
-\* check for the smaller race between this read and its shutdown lock."  An
-\* Unload that the pool calls after it read ActiveStreams() = 0 does not end
-\* a generation that was admitted in between.
+\* invalidation." UnloadIfIdle must spare a generation admitted between
+\* the pool's ActiveStreams() snapshot and the handle's shutdown lock.
 EvictionSparesActiveWork == ~struck
 
-\* The pool engine treats an Unload that returns an error as "the model is
-\* still resident" and puts the handle back in its cache
-\* (restoreAfterFailedEviction in sdk/pool/engine/eviction.go).  An Unload
-\* that returned an error has not closed the handle.
+\* Historical limit, not a promise: both Unload and a started UnloadIfIdle
+\* can time out with the handle closed. CachedMalina checks what Acquire
+\* does with such a handle after restoreAfterFailedEviction.
 FailedUnloadKeepsHandleOpen == ures = "ctx" => ~closed
 
 -----------------------------------------------------------------------------

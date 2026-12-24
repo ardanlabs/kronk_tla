@@ -17,11 +17,12 @@
 (*   "sync"    nonStreaming: Chat, Embeddings, Rerank, Tokenize, Decision, *)
 (*             Speech and the non-streaming Response.  The permit is       *)
 (*             released by a defer when the call returns or panics.        *)
-(*   "stream"  streaming and streamingWith: ChatStreaming and              *)
-(*             ResponseStreaming.  A goroutine forwards the model's        *)
-(*             channel to the caller's and releases the permit when it     *)
-(*             ends.  The model's own stream is counted separately, in     *)
-(*             Model.activeStreams, and can outlive that goroutine.        *)
+(*             BatchSeq models work the engine can still own after a      *)
+(*             cancelled caller returns. It is outside this permit.       *)
+(*   "stream"  startStream: ChatStreaming and ResponseStreaming. The       *)
+(*             caller owns the permit until it hands off to the forwarder. *)
+(*             Even on failure the forwarder drains the model's channel    *)
+(*             before releasing admission and exposing EOF.                *)
 (*                                                                         *)
 (* Left out on purpose: what a request computes, the content and number    *)
 (* of messages (a blocked send is a state, not a full buffer), wall-clock  *)
@@ -45,9 +46,9 @@ CONSTANTS
     \* @type: Bool;
     AbandonCancels,  \* TRUE: a consumer that stops reading also cancels its context
     \* @type: Bool;
-    StartCanPanic,   \* TRUE: the call that starts a stream may panic on the caller's goroutine
+    StartCanPanic,   \* TRUE: admission logging or starting a stream may panic
     \* @type: Bool;
-    ProcessCanPanic, \* TRUE: the forwarding goroutine may panic (streamProcessor.Process)
+    ProcessCanPanic, \* TRUE: the forwarder may panic while processing a response
     \* @type: Bool;
     UnloadTimesOut   \* TRUE: the context given to Unload is certain to end
 
@@ -92,10 +93,10 @@ handleVars == <<state, freed, upc, expired, ures>>
 
 \* Requests that own a permit: admitted, and not yet at the receive in
 \* releaseAdmission.  A stream that was returned to its caller is among them.
-Holders == {r \in Requests : pc[r] \in {"run", "stream", "blocked", "rel"}}
+Holders == {r \in Requests : pc[r] \in {"check", "run", "stream", "blocked", "drain", "rel"}}
 
 \* Requests between activeStreams.Add(1) and activeStreams.Add(-1).
-Counted == {r \in Requests : pc[r] \in {"wait", "run", "stream", "blocked", "rel", "dec"}}
+Counted == Holders \cup {r \in Requests : pc[r] \in {"wait", "dec"}}
 
 \* Requests for which code that uses the native context may be running.
 NativeWork(r) == (shape[r] = "sync" /\ pc[r] = "run") \/ mstream[r]
@@ -109,8 +110,8 @@ TypeOK ==
     /\ upc \in {"idle", "wait", "model"}
     /\ expired \in BOOLEAN
     /\ ures \in {"none", "ok", "already", "busy", "model"}
-    /\ pc \in [Requests -> {"idle", "enter", "wait", "run", "stream", "blocked",
-                            "rel", "dec", "panicked"}]
+    /\ pc \in [Requests -> {"idle", "enter", "wait", "check", "run", "stream",
+                            "blocked", "drain", "rel", "dec"}]
     /\ shape \in [Requests -> {"sync", "stream"}]
     /\ cancelled \in [Requests -> BOOLEAN]
     /\ gone \in [Requests -> BOOLEAN]
@@ -148,12 +149,10 @@ Call(r, s) ==
     /\ pc' = [pc EXCEPT ![r] = "enter"]
     /\ UNCHANGED <<permits, active, mActive, handleVars, cancelled, gone, mstream>>
 
-\* acquireAdmission: only modelReady can count up, even when a failed
-\* shutdown can be retried. Unload holds the mutex for its activeStreams
-\* wait, not for model cleanup. Lock ignores the request's context.
+\* acquireAdmission can take the mutex during drain.Wait. It rejects new
+\* requests then, even if the wait will eventually time out and reopen.
 Enter(r) ==
     /\ pc[r] = "enter"
-    /\ upc # "wait"
     /\ IF state # "ready"
        THEN Leave(r) /\ UNCHANGED active
        ELSE /\ active' = active + 1
@@ -161,13 +160,22 @@ Enter(r) ==
             /\ UNCHANGED <<cancelled, gone>>
     /\ UNCHANGED <<permits, mActive, handleVars, shape, mstream>>
 
-\* acquireAdmission, the select: krn.admissionCh <- struct{}{}.
-Admit(r) ==
+\* The send may win the select even when admissionCtx.Done() is ready.
+TakePermit(r) ==
     /\ pc[r] = "wait"
     /\ permits < Capacity
     /\ permits' = permits + 1
-    /\ pc' = [pc EXCEPT ![r] = "run"]
+    /\ pc' = [pc EXCEPT ![r] = "check"]
     /\ UNCHANGED <<active, mActive, handleVars, shape, cancelled, gone, mstream>>
+
+\* Recheck admissionCtx.Err() after the send. The admission timer may fire
+\* independently of caller cancellation, in which case we also release.
+Admit(r) ==
+    /\ pc[r] = "check"
+    /\ \/ /\ ~cancelled[r]
+          /\ pc' = [pc EXCEPT ![r] = "run"]
+       \/ pc' = [pc EXCEPT ![r] = "rel"]
+    /\ UNCHANGED <<permits, active, mActive, handleVars, shape, cancelled, gone, mstream>>
 
 \* acquireAdmission, the select: <-admissionCtx.Done() because the caller's
 \* context is done, then activeStreams.Add(-1).
@@ -194,14 +202,8 @@ SyncReturn(r) ==
     /\ pc' = [pc EXCEPT ![r] = "rel"]
     /\ UNCHANGED <<permits, active, mActive, handleVars, shape, cancelled, gone, mstream>>
 
-\* streaming and streamingWith: lch, err := f(mdl), which is
-\* Model.chatStreaming up to its return.
-\*   - It returns a channel: Model.activeStreams.Add(1) happened and the
-\*     forwarding goroutine starts.  The caller now has the stream.
-\*   - It returns an error: the model counted up and down again, and the
-\*     wrapper calls releaseAdmission.
-\*   - It panics: there is no defer between acquireAdmission and f(mdl), so
-\*     nothing releases the permit or the count.
+\* startStream: only a non-nil stream hands the permit to the forwarder.
+\* Before handoff, chatStreaming unwinds its own active count on failure.
 StreamStart(r) ==
     /\ pc[r] = "run"
     /\ shape[r] = "stream"
@@ -210,10 +212,15 @@ StreamStart(r) ==
           /\ pc' = [pc EXCEPT ![r] = "stream"]
        \/ /\ pc' = [pc EXCEPT ![r] = "rel"]
           /\ UNCHANGED <<mActive, mstream>>
-       \/ /\ StartCanPanic
-          /\ pc' = [pc EXCEPT ![r] = "panicked"]
-          /\ UNCHANGED <<mActive, mstream>>
     /\ UNCHANGED <<permits, active, handleVars, shape, cancelled, gone>>
+
+\* Both acquireAdmission's completion logger and startStream have a defer
+\* for panics before the next owner can take responsibility for release.
+StartupPanic(r) ==
+    /\ StartCanPanic
+    /\ pc[r] = "check" \/ (pc[r] = "run" /\ shape[r] = "stream")
+    /\ pc' = [pc EXCEPT ![r] = "rel"]
+    /\ UNCHANGED <<permits, active, mActive, handleVars, shape, cancelled, gone, mstream>>
 
 \* The model ends its stream: Model.activeStreams.Add(-1) and close of the
 \* model's channel, in batchEngine.finishSlot (completeSlot), failJob, or the
@@ -227,17 +234,14 @@ ModelFinish(r) ==
     /\ cancelled' = [cancelled EXCEPT ![r] = pc[r] # "idle" /\ @]
     /\ UNCHANGED <<permits, active, handleVars, pc, shape, gone>>
 
-\* The model is certain to end the stream: someone drains its channel, or the
-\* context is done, or batchEngine.stop was called (Model.Unload calls it
-\* after the transition to unloading, and drainSlots ends every stream).
-\* Otherwise the last responses may wait in batchEngine.parkDelivery for a
-\* reader that is gone.
-Draining(r) == cancelled[r] \/ pc[r] = "stream" \/ state # "ready"
+\* Closing admission does not stop the batch loop. While a consumer blocks
+\* delivery the producer may need cancellation or a reader to finish.
+Draining(r) == cancelled[r] \/ pc[r] \in {"stream", "drain"}
 
 \* The forwarding goroutine: range over the model's channel ends because the
 \* model closed it.
 WrapperDone(r) ==
-    /\ pc[r] = "stream"
+    /\ pc[r] \in {"stream", "drain"}
     /\ ~mstream[r]
     /\ pc' = [pc EXCEPT ![r] = "rel"]
     /\ UNCHANGED <<permits, active, mActive, handleVars, shape, cancelled, gone, mstream>>
@@ -250,21 +254,18 @@ WrapperBlock(r) ==
     /\ pc' = [pc EXCEPT ![r] = "blocked"]
     /\ UNCHANGED <<permits, active, mActive, handleVars, shape, cancelled, gone, mstream>>
 
-\* The forwarding goroutine: sendMessage returns ctx.Err().  The loop ends
-\* without draining the model's channel, so the model's stream can still be
-\* running.
+\* On error or recovered panic, startStream drains source to EOF. The final
+\* error send has a bounded wait, so it cannot strand the permit.
 WrapperCancel(r) ==
     /\ pc[r] \in {"stream", "blocked"}
     /\ cancelled[r]
-    /\ pc' = [pc EXCEPT ![r] = "rel"]
+    /\ pc' = [pc EXCEPT ![r] = "drain"]
     /\ UNCHANGED <<permits, active, mActive, handleVars, shape, cancelled, gone, mstream>>
 
-\* The forwarding goroutine panics (streamProcessor code in streamingWith)
-\* and its deferred function recovers.  The request context is not cancelled.
 WrapperPanic(r) ==
     /\ ProcessCanPanic
     /\ pc[r] = "stream"
-    /\ pc' = [pc EXCEPT ![r] = "rel"]
+    /\ pc' = [pc EXCEPT ![r] = "drain"]
     /\ UNCHANGED <<permits, active, mActive, handleVars, shape, cancelled, gone, mstream>>
 
 \* releaseAdmission: <-krn.admissionCh.
@@ -283,9 +284,8 @@ CountDown(r) ==
 
 -----------------------------------------------------------------------------
 \* The environment: the request's context is cancelled or passes its deadline.
-\* The model's stream reads the same context, also after the request is over.
 Cancel(r) ==
-    /\ pc[r] \notin {"idle", "panicked"} \/ mstream[r]
+    /\ pc[r] # "idle"
     /\ ~cancelled[r]
     /\ cancelled' = [cancelled EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<permits, active, mActive, handleVars, pc, shape, gone, mstream>>
@@ -301,15 +301,17 @@ Abandon(r) ==
     /\ UNCHANGED <<permits, active, mActive, handleVars, pc, shape, mstream>>
 
 -----------------------------------------------------------------------------
-\* Kronk.unload: take krn.shutdown. A concurrent call during model cleanup
-\* returns "already unloaded" without disturbing the owner's deadline or
-\* progress. A retry from modelUnloadFailed starts with a fresh context.
+\* Kronk.unload closes admission under shutdown, then unlocks before waiting.
+\* UnloadIfIdle takes this same path at zero; its busy return changes nothing.
+\* At zero drain.Wait skips the timer, including on a retry after failure.
 UnloadBegin ==
-    /\ upc # "wait"
     /\ IF state \in {"unloading", "unloaded"}
-       THEN ures' = "already" /\ UNCHANGED <<upc, expired>>
-       ELSE upc' = "wait" /\ expired' = FALSE /\ UNCHANGED ures
-    /\ UNCHANGED <<permits, active, mActive, state, freed, pc, shape, cancelled,
+       THEN ures' = "already" /\ UNCHANGED <<state, upc, expired>>
+       ELSE /\ state' = "unloading"
+            /\ upc' = IF active = 0 THEN "model" ELSE "wait"
+            /\ expired' = FALSE
+            /\ ures' = "none"
+    /\ UNCHANGED <<permits, active, mActive, freed, pc, shape, cancelled,
                    gone, mstream>>
 
 \* The environment: the context given to Unload is done.  Unload adds a five
@@ -322,25 +324,22 @@ UnloadDeadline ==
     /\ UNCHANGED <<permits, active, mActive, state, freed, upc, ures, pc, shape,
                    cancelled, gone, mstream>>
 
-\* Kronk.unload: mark modelUnloading and unlock. No request can count up
-\* between the zero check and the mark. On retry the count is already zero;
-\* the loop does not look at the context in that case.
-UnloadMark ==
+\* The drain timer sees zero. Only now can model cleanup start.
+UnloadDrained ==
     /\ upc = "wait"
     /\ active = 0
-    /\ state' = "unloading"
     /\ upc' = "model"
-    /\ UNCHANGED <<permits, active, mActive, freed, expired, ures, pc, shape,
+    /\ UNCHANGED <<permits, active, mActive, state, freed, expired, ures, pc, shape,
                    cancelled, gone, mstream>>
 
-\* Kronk.unload: <-ctx.Done() while streams are active. Still modelReady.
+\* The deadline can win even if the last request left between polls.
 UnloadBusy ==
     /\ upc = "wait"
-    /\ active > 0
     /\ expired
+    /\ state' = "ready"
     /\ upc' = "idle"
     /\ ures' = "busy"
-    /\ UNCHANGED <<permits, active, mActive, state, freed, expired, pc, shape,
+    /\ UNCHANGED <<permits, active, mActive, freed, expired, pc, shape,
                    cancelled, gone, mstream>>
 
 \* Model.Unload: batchEngine.stop returned, the loop over Model.activeStreams
@@ -358,7 +357,7 @@ UnloadFree ==
 
 \* Model.Unload: <-ctx.Done() in batchEngine.stop (which waits for the batch
 \* loop to exit even when it is idle) or in the loop over
-\* Model.activeStreams. Model.unloaded goes back to false. Kronk records
+\* Model.activeStreams. Model.unloaded stays true. Kronk records
 \* modelUnloadFailed under krn.shutdown without reopening admission.
 UnloadModelTimeout ==
     /\ upc = "model"
@@ -372,19 +371,19 @@ UnloadModelTimeout ==
 -----------------------------------------------------------------------------
 \* Steps of a request that are certain to be taken once they can be.
 RequestStep(r) ==
-    \/ Enter(r) \/ Admit(r) \/ WaitCancel(r) \/ WaitTimeout(r)
+    \/ Enter(r) \/ TakePermit(r) \/ Admit(r) \/ WaitCancel(r) \/ WaitTimeout(r)
     \/ SyncReturn(r) \/ StreamStart(r)
     \/ WrapperDone(r) \/ WrapperCancel(r)
     \/ Release(r) \/ CountDown(r)
 
-UnloadStep == UnloadMark \/ UnloadBusy \/ UnloadFree \/ UnloadModelTimeout
+UnloadStep == UnloadDrained \/ UnloadBusy \/ UnloadFree \/ UnloadModelTimeout
 
 Next ==
     \/ \E r \in Requests :
           \/ \E s \in {"sync", "stream"} : Call(r, s)
           \/ RequestStep(r)
           \/ ModelFinish(r)
-          \/ WrapperBlock(r) \/ WrapperPanic(r)
+          \/ StartupPanic(r) \/ WrapperBlock(r) \/ WrapperPanic(r)
           \/ Cancel(r) \/ Abandon(r)
     \/ UnloadBegin
     \/ UnloadDeadline
@@ -395,9 +394,6 @@ Next ==
 \* Unload are up to the environment and may never happen.
 Fairness ==
     /\ \A r \in Requests : WF_vars(RequestStep(r))
-    \* sync.Mutex does not starve a waiter: a request waiting for the lock
-    \* gets it between two Unload calls.
-    /\ \A r \in Requests : SF_vars(Enter(r))
     /\ \A r \in Requests : WF_vars(Draining(r) /\ ModelFinish(r))
     /\ WF_vars(UnloadStep)
     \* Unload's context always has a deadline (Unload adds five seconds when
@@ -417,8 +413,7 @@ CapacityRespected == Cardinality(Holders) <= Capacity
 \* release capacity."  And: "Release each owned permit ... exactly once,
 \* including early errors."  The permits taken are exactly those of the
 \* requests that own one; a permit that nobody will give back, or one given
-\* back twice, makes the two differ.  (Needs StartCanPanic = FALSE, and so do
-\* CounterMatchesCounted and QuiescentClean.)
+\* back twice, makes the two differ.
 PermitsMatchHolders == permits = Cardinality(Holders)
 
 \* 20.5.3: "Track active use across the operation" and "Release each owned
@@ -432,12 +427,19 @@ ModelCounterMatches == mActive = Cardinality({r \in Requests : mstream[r]})
 \* early errors."  When every request has returned to its caller, by any
 \* path, nothing is held.
 QuiescentClean ==
-    (\A r \in Requests : pc[r] \in {"idle", "enter", "panicked"})
+    (\A r \in Requests : pc[r] \in {"idle", "enter"})
     => permits = 0 /\ active = 0
 
-\* 20.5.3: "Coordinate unload with admission and outstanding work."  Once the
-\* handle starts shutdown, no request is counted, waiting or admitted.
-NoRequestAfterMarked == state # "ready" => Counted = {} /\ permits = 0
+\* Previously counted requests may finish during drain.Wait. The barrier
+\* for zero outstanding work is entry into Model.Unload, not the earlier
+\* closing of admission. Check both boundaries independently.
+CleanupStarted == upc = "model" \/ state \in {"failed", "unloaded"}
+NoRequestAfterMarked == CleanupStarted => Counted = {} /\ permits = 0
+NoNewEntryStep == state # "ready" => Counted' \subseteq Counted
+NoNewEntry == [][NoNewEntryStep]_vars
+CancellationWinsStep ==
+    \A r \in Requests : pc[r] = "check" /\ cancelled[r] => pc'[r] # "run"
+CancellationWins == [][CancellationWinsStep]_vars
 
 \* A timeout waiting for requests leaves the handle open; a timeout during
 \* cleanup must not reopen it. A second Unload cannot take over cleanup
@@ -445,7 +447,7 @@ NoRequestAfterMarked == state # "ready" => Counted = {} /\ permits = 0
 ShutdownConsistent ==
     /\ ures = "busy" /\ upc = "idle" => state = "ready"
     /\ ures = "model" => state # "ready"
-    /\ (upc = "model") <=> (state = "unloading")
+    /\ (upc # "idle") <=> (state = "unloading")
     /\ freed <=> (state = "unloaded")
     /\ freed => upc = "idle"
 
@@ -453,7 +455,7 @@ ShutdownConsistent ==
 NoUseAfterFree == freed => \A r \in Requests : ~NativeWork(r)
 
 \* While its context is not cancelled, a request's native work is covered by
-\* its permit.  (Needs ProcessCanPanic = FALSE.)
+\* its permit.
 PermitCoversLiveWork ==
     \A r \in Requests : NativeWork(r) /\ ~cancelled[r] => r \in Holders
 
@@ -461,16 +463,10 @@ PermitCoversLiveWork ==
 UnloadOkMeansFreed == ures = "ok" => freed
 
 -----------------------------------------------------------------------------
-(* Additional checks in AdmissionKnown.cfg and InterruptedUnload.cfg. *)
-
-\* 20.5.3: "A permit lasts through ... terminal cleanup of a stream."  The
-\* permit of a cancelled stream is released by the forwarding goroutine, not
-\* by the model's cleanup of the stream, so native work can outlive it.
+\* Even cancelled streams must hold their permit until model EOF.
 PermitCoversNativeWork == \A r \in Requests : NativeWork(r) => r \in Holders
 
-\* No native work runs for a handle marked for shutdown. The second
-\* wait, in Model.Unload, is what keeps NoUseAfterFree true.
-NoWorkAfterMarked == state # "ready" => \A r \in Requests : ~NativeWork(r)
+NoWorkAfterMarked == CleanupStarted => \A r \in Requests : ~NativeWork(r)
 
 \* A failed unload may leave admission closed. If the native context is
 \* still live, the next Unload must be able to start cleanup again (#1302).
@@ -484,12 +480,7 @@ CanRetryUnload ==
 \* cancelled or timed out.
 EntryEnds == \A r \in Requests : pc[r] = "enter" ~> pc[r] # "enter"
 
-\* 20.5.3: "Propagate cancellation into waits".  A request whose context is
-\* done leaves the wait for krn.shutdown without waiting for Unload to
-\* finish.  This is liveness, not safety: any code, fixed or not, passes
-\* through a state where the context is done and the request has not yet
-\* seen it.  It holds only because Unload's own context ends
-\* (UnloadTimesOut); it fails without that: AdmissionKnown.cfg.
+\* Enter no longer needs an unload deadline to acquire the shutdown lock.
 CancelledEntryEnds ==
     \A r \in Requests : (pc[r] = "enter" /\ cancelled[r]) ~> pc[r] # "enter"
 
@@ -502,7 +493,7 @@ WaitEnds == \A r \in Requests : pc[r] = "wait" ~> pc[r] # "wait"
 AbandonedStreamEnds == \A r \in Requests : gone[r] ~> pc[r] = "idle"
 
 \* Every request ends, and so does every stream the model runs.
-\* (Need AbandonCancels = TRUE and both panic constants FALSE.)
+\* Needs AbandonCancels = TRUE.
 RequestEnds == \A r \in Requests : pc[r] # "idle" ~> pc[r] = "idle"
 ModelStreamEnds == \A r \in Requests : mstream[r] ~> ~mstream[r]
 

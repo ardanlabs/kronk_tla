@@ -203,11 +203,11 @@ Plan(j, p) ==
             /\ UNCHANGED ent
     /\ UNCHANGED <<loop, unloaded>>
 
-\* The request never reaches its restore or its boundary: prepareChat
-\* fails, or submit fails and chatStreaming's deferred function runs (both
-\* call releaseIMCReservationIfHeld), it is cancelled in the queue or the
-\* engine shuts down (failJob), startSlot or the media setup fails before
-\* continueStartSlot, or continueStartSlot's waitForPendingDecode fails
+\* The request never reaches its restore or its boundary: chatStreaming's
+\* deferred cleanup runs on preparation or submission failure (both call
+\* releaseIMCReservationIfHeld), it is cancelled in the queue or the engine
+\* shuts down (failJob), startSlot or resumeMediaSetup rejects the prompt
+\* budget before restore, or continueStartSlot's waitForPendingDecode fails
 \* (finishSlot, or the deferred release).  A build request that ends here
 \* builds nothing, and so does one whose prefill never stops at the
 \* boundary (a resident sequence already reaches past it; the media
@@ -343,8 +343,9 @@ BuildFill(j, ok) ==
                 /\ UNCHANGED ent
         /\ UNCHANGED <<loop, unloaded>>
 
-\* snapshotSystemCache: snapshotDraftCheckpoint.  A missing draft snapshot
-\* is logged and the build goes on to publish the target alone.
+\* snapshotSystemCache passes the request context to snapshotDraftCheckpoint,
+\* unlike finishStartSlot's context.WithoutCancel for working sessions.
+\* A draft failure is logged, but does not prevent target publication.
 \*   "ok"    the drafter's bytes are committed
 \*   "none"  the snapshot failed (no draft state at the boundary, a short
 \*           extract, a refused Commit) and the store is empty: the
@@ -413,10 +414,11 @@ BuildAbortMeta(j) ==
         /\ UNCHANGED unloaded
 
 -----------------------------------------------------------------------------
-\* Model.Unload: Close every store.  The metadata is not cleared; the model
-\* is not used again.  activeStreams, raised before a request is planned
-\* and lowered after it ends, keeps Unload away from requests in flight
-\* (Admission.tla models that); UnloadWaitsForRequests = FALSE drops it.
+\* Model.Unload closes admission, stops the batch loop and calls drain.Wait
+\* before closing stores. beginActiveOperation precedes planning; failure
+\* cleanup, failJob and releaseSlot all drop the pin before endActiveOperation.
+\* Model only the final Close: an interrupted unload keeps admission closed
+\* and leaves the stores intact. UnloadWaitsForRequests = FALSE drops the wait.
 Unload ==
     /\ ~unloaded
     /\ UnloadWaitsForRequests => \A j \in Jobs : job[j].pc = "idle"
@@ -508,6 +510,17 @@ PinnedUnchanged == [][PinnedUnchangedStep]_vars
 \* request is left.
 PinsCounted ==
     \A e \in Entries : ent[e].pins = Cardinality(Pinners(e))
+
+\* Counting flags alone would miss a request giving up its pin too early.
+\* A hit owns a pin even before submission and through the last draft read.
+RestoreOwnsPin ==
+    \A j \in Jobs :
+        /\ job[j].pinned <=> job[j].kind = "restore"
+        /\ job[j].pc \in RestorePCs => job[j].pinned
+
+\* No builder or reader can still own a store when Model.Unload closes it.
+ClosedUnowned ==
+    unloaded => \A e \in Entries : ent[e].pins = 0 /\ ~ent[e].building
 
 \* A build marker always has the one build that will clear it, and a build
 \* always holds its marker: no leaked marker, no second builder of an

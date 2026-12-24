@@ -5,8 +5,9 @@
 (* worker goroutine, mediaSetup.prepare, resumeMediaSetup, mediaSetup.free)*)
 (* and the places in the batch engine that start, poll, consume and end    *)
 (* them: startSlot (the per-request mtmd context, then queueMediaSetup)    *)
-(* and continueStartSlot / startSlotMedia (the hand-over of the prepared   *)
-(* bitmaps and chunks, or of setup.media for an IMC media build) in        *)
+(* and applyIMCPromptBudget, continueStartSlot and startSlotMedia (the     *)
+(* hand-over of the bitmaps and chunks, or of setup.media for an IMC       *)
+(* build or append) in                                                     *)
 (* batchgen_slot_start.go and batchgen_imc_prepare.go; hasRunnableSlots,   *)
 (* releaseCanceledSlots and fillSlots in batchgen_schedule.go;             *)
 (* processLoop, processBatch (beginBatch, admitBatch, the decode failure  *)
@@ -28,7 +29,9 @@
 (* bitmaps and tokenizes them into chunks.  Until the worker closes done,  *)
 (* only the worker touches those and the mtmd context.  On IMC failure,    *)
 (* newIMCMediaPreparation (caching_imc_media.go) frees its private objects *)
-(* before returning; on success it gives them to setup.  The batch loop    *)
+(* before returning; on success it gives them to setup. Before restore or  *)
+(* hand-over, resumeMediaSetup checks the full physical size plus the tail.*)
+(* An oversized IMC result is freed from setup, not by prefill. The loop   *)
 (* never waits for a worker it does not have to: it looks at done without  *)
 (* blocking (hasRunnableSlots, resumeMediaSetup), and the worker calls     *)
 (* wake after done so an idle loop looks again.  A slot whose worker has   *)
@@ -50,12 +53,14 @@
 (*     cancel and the wait are two steps (FinishAll, then Join).           *)
 (*   - submit and stop: stop's admissionMu barrier means that once         *)
 (*     shutdownCh is closed no submit can still put a job on requestQ.     *)
-(*   - A worker step (one bitmap decode, or InputChunksInit plus           *)
-(*     tokenizeMedia plus the last ctx.Err) is one step: only the worker   *)
-(*     touches what it writes until done is closed.                        *)
+(*   - Only the worker touches native objects until done is closed. Model  *)
+(*     each native call as one step, then check ctx.Err separately so a   *)
+(*     cancellation during tokenization can trigger private cleanup.      *)
 (*                                                                         *)
 (* Left out on purpose: text-only requests (no worker); the number of      *)
-(* media items (one bitmap stands for all); IMC details after preparation  *)
+(* media items (one bitmap stands for all); plans rejected by startSlot   *)
+(* before a worker is needed (including full exact IMC hits, whose size   *)
+(* is known from the cache); IMC details after preparation                 *)
 (* (the hand-over moves setup.media as startSlotMedia moves bitmaps and   *)
 (* chunks); prefill, generation and delivery beyond "a running slot either *)
 (* finishes or needs one more round"; parked delivery and finishPending    *)
@@ -85,6 +90,10 @@ CONSTANTS
     NSlots,          \* len(batchEngine.slots)
     \* @type: Int;
     MaxCancels,      \* how many clients may cancel in one run
+    \* @type: Int;
+    ContextWindow,   \* KV cells; at least one must remain for generation
+    \* @type: Int;
+    TailTokens,      \* nonempty text tail of an IMC media plan
     \* @type: Bool;
     CtxInitCanFail,  \* TRUE: mtmd.InitFromFile in startSlot may fail
     \* @type: Bool;
@@ -98,6 +107,7 @@ CONSTANTS
 
 ASSUME /\ NSlots \in Nat \ {0}
        /\ MaxCancels \in Nat
+       /\ TailTokens > 0 /\ ContextWindow > TailTokens + 1
        /\ CtxInitCanFail \in BOOLEAN
        /\ PrepareCanFail \in BOOLEAN
        /\ StartCanFail \in BOOLEAN
@@ -119,6 +129,8 @@ VARIABLES
     werr,         \* werr[j]: setup.err is set
     \* @type: Str -> Bool;
     setupCancel,  \* setupCancel[j]: setup.cancel has been called
+    \* @type: Str -> Int;
+    physical,     \* setup.media.totalPhysicalTokens; zero without an IMC result
     \* @type: Str -> Set(Str);
     allocated,    \* allocated[j]: every resource ever created for j
     \* @type: Str -> (Str -> Set(Str));
@@ -134,7 +146,7 @@ VARIABLES
     \* @type: Int -> Str;
     sjob,         \* sjob[k]: the job of slot k (active iff not NoJob)
     \* @type: Int -> Str;
-    ms,           \* ms[k]: slots[k].mediaSetup: "nil", "unready", "ready"
+    ms,           \* "checked" between resumeMediaSetup and continueStartSlot
     \* @type: Seq(Str);
     queue,        \* batchEngine.requestQ
     \* @type: Seq(Str);
@@ -154,7 +166,7 @@ VARIABLES
 
 jobVars  == <<jpc, cancelled, res, gen>>
 workVars == <<wpc, werr, setupCancel>>
-resVars  == <<allocated, held, localFree, nfree, ctxSt, ctxFree>>
+resVars  == <<physical, allocated, held, localFree, nfree, ctxSt, ctxFree>>
 \* @type: <<Int -> Str, Int -> Str>>;
 slotVars == <<sjob, ms>>
 engVars  == <<queue, pending, wakeTok, shut, epc, cur, mode, modelFreed>>
@@ -174,10 +186,15 @@ Range(s) == {s[i] : i \in DOMAIN s}
 Done(j) == wpc[j] \in {"wake", "exited"}
 
 \* The worker may still touch its resources and the mtmd context.
-Touching(j) == wpc[j] \in {"bitmap", "tokenize", "cleanup", "close"}
+Touching(j) == wpc[j] \in {"bitmap", "tokenize", "result", "cleanup", "close"}
 
 \* The context the worker sees: derived from the job's.
 CtxDone(j) == cancelled[j] \/ setupCancel[j]
+
+\* The worker tokenizes the entire stable render, not just the appended
+\* part or the M-RoPE logical positions. Represent both sides of the gate:
+\* room for one output token, or no room once the text tail is added.
+PhysicalSizes == {ContextWindow - TailTokens - 1, ContextWindow - TailTokens}
 
 \* Apalache checks a finite set of queues instead of the infinite Seq.
 StateTypes ==
@@ -185,9 +202,10 @@ StateTypes ==
     /\ cancelled \in [Jobs -> BOOLEAN]
     /\ res \in [Jobs -> {"none", "ok", "err", "cancel", "shutdown"}]
     /\ gen \in [Jobs -> 0..1]
-    /\ wpc \in [Jobs -> {"none", "bitmap", "tokenize", "cleanup", "close", "wake", "exited"}]
+    /\ wpc \in [Jobs -> {"none", "bitmap", "tokenize", "result", "cleanup", "close", "wake", "exited"}]
     /\ werr \in [Jobs -> BOOLEAN]
     /\ setupCancel \in [Jobs -> BOOLEAN]
+    /\ physical \in [Jobs -> PhysicalSizes \cup {0}]
     /\ allocated \in [Jobs -> SUBSET Resources]
     /\ held \in [Jobs -> [Kinds -> SUBSET {"worker", "setup", "slot"}]]
     /\ localFree \in [Jobs -> [Kinds -> Nat]]
@@ -195,10 +213,10 @@ StateTypes ==
     /\ ctxSt \in [Jobs -> {"none", "live", "freed"}]
     /\ ctxFree \in [Jobs -> Nat]
     /\ sjob \in [Slots -> Jobs \cup {NoJob}]
-    /\ ms \in [Slots -> {"nil", "unready", "ready"}]
+    /\ ms \in [Slots -> {"nil", "unready", "checked", "ready"}]
     /\ wakeTok \in BOOLEAN
     /\ shut \in BOOLEAN
-    /\ epc \in {"top", "arm", "idle", "release", "resume", "fill", "decode",
+    /\ epc \in {"top", "arm", "idle", "release", "resume", "continue", "fill", "decode",
                 "finAll", "join", "drain", "drainQ", "exited"}
     /\ cur \in Slots
     /\ mode \in {"decode", "drain"}
@@ -214,6 +232,7 @@ Init ==
     /\ wpc = [j \in Jobs |-> "none"]
     /\ werr = [j \in Jobs |-> FALSE]
     /\ setupCancel = [j \in Jobs |-> FALSE]
+    /\ physical = [j \in Jobs |-> 0]
     /\ allocated = [j \in Jobs |-> {}]
     /\ held = [j \in Jobs |-> [r \in Kinds |-> {}]]
     /\ localFree = [j \in Jobs |-> [r \in Kinds |-> 0]]
@@ -243,6 +262,7 @@ ReleaseSlots(F, why, h) ==
     LET JF == {sjob[k] : k \in F}
         Of(j) == CHOOSE k \in F : sjob[k] = j
     IN  /\ held' = [j \in Jobs |-> IF j \in JF THEN [r \in Kinds |-> {}] ELSE h[j]]
+        /\ physical' = [j \in Jobs |-> IF j \in JF THEN 0 ELSE physical[j]]
         /\ UNCHANGED <<allocated, localFree>>
         /\ nfree' = [j \in Jobs |->
                        IF j \in JF THEN [r \in Kinds |-> nfree[j][r] + Cardinality(h[j][r] \cap {"setup", "slot"})]
@@ -327,23 +347,37 @@ WBitmap(j) ==
                /\ werr' = [werr EXCEPT ![j] = TRUE]
                /\ wpc' = [wpc EXCEPT ![j] = "close"]
                /\ UNCHANGED <<allocated, held>>
-    /\ UNCHANGED <<jobVars, setupCancel, localFree, nfree, ctxSt, ctxFree, slotVars, engVars>>
+    /\ UNCHANGED <<jobVars, setupCancel, physical, localFree, nfree, ctxSt, ctxFree, slotVars, engVars>>
 
-\* ctx.Err(), InputChunksInit, tokenizeMedia (native), the last ctx.Err().
+\* ctx.Err(), InputChunksInit and tokenizeMedia (native). The chunk list
+\* belongs to the same owner as the bitmap until preparation succeeds.
 WTokenize(j) ==
     /\ wpc[j] = "tokenize"
     /\ IF CtxDone(j)
        THEN /\ werr' = [werr EXCEPT ![j] = TRUE]
             /\ UNCHANGED <<allocated, held>>
        ELSE /\ allocated' = [allocated EXCEPT ![j] = @ \cup {"chunks"}]
-            /\ \/ /\ UNCHANGED werr
-                  /\ held' = [held EXCEPT ![j] = [r \in Kinds |-> {"setup"}]]
-               \/ /\ PrepareCanFail
-                  /\ werr' = [werr EXCEPT ![j] = TRUE]
-                  /\ held' = [held EXCEPT ![j]["chunks"] = held[j]["bitmap"]]
-    /\ wpc' = [wpc EXCEPT ![j] = IF werr'[j] /\ "worker" \in held[j]["bitmap"]
-                                   THEN "cleanup" ELSE "close"]
-    /\ UNCHANGED <<jobVars, setupCancel, localFree, nfree, ctxSt, ctxFree, slotVars, engVars>>
+            /\ held' = [held EXCEPT ![j]["chunks"] = held[j]["bitmap"]]
+            /\ \/ UNCHANGED werr
+               \/ PrepareCanFail /\ werr' = [werr EXCEPT ![j] = TRUE]
+    /\ wpc' = [wpc EXCEPT ![j] = "result"]
+    /\ UNCHANGED <<jobVars, setupCancel, physical, localFree, nfree, ctxSt, ctxFree, slotVars, engVars>>
+
+\* The last ctx.Err() and the return to queueMediaSetup. A successful IMC
+\* result hands its private resources and physical token count to setup.
+WResult(j) ==
+    LET imc == "worker" \in held[j]["bitmap"]
+    IN  /\ wpc[j] = "result"
+        /\ IF werr[j] \/ CtxDone(j)
+           THEN /\ werr' = [werr EXCEPT ![j] = TRUE]
+                /\ wpc' = [wpc EXCEPT ![j] = IF imc THEN "cleanup" ELSE "close"]
+                /\ UNCHANGED <<held, physical>>
+           ELSE /\ wpc' = [wpc EXCEPT ![j] = "close"]
+                /\ held' = [held EXCEPT ![j] = [r \in Kinds |-> {"setup"}]]
+                /\ \E size \in (IF imc THEN PhysicalSizes ELSE {0}) :
+                       physical' = [physical EXCEPT ![j] = size]
+                /\ UNCHANGED werr
+        /\ UNCHANGED <<jobVars, setupCancel, allocated, localFree, nfree, ctxSt, ctxFree, slotVars, engVars>>
 
 \* newIMCMediaPreparation's deferred p.free() on error, before close(done).
 \* No private pointer escapes to setup; the slot still owns the context.
@@ -353,7 +387,7 @@ WCleanup(j) ==
                          localFree[j][r] + (IF "worker" \in held[j][r] THEN 1 ELSE 0)]]
     /\ held' = [held EXCEPT ![j] = [r \in Kinds |-> held[j][r] \ {"worker"}]]
     /\ wpc' = [wpc EXCEPT ![j] = "close"]
-    /\ UNCHANGED <<jobVars, werr, setupCancel, allocated, nfree, ctxSt, ctxFree, slotVars, engVars>>
+    /\ UNCHANGED <<jobVars, werr, setupCancel, physical, allocated, nfree, ctxSt, ctxFree, slotVars, engVars>>
 
 \* The deferred close(setup.done).
 WClose(j) ==
@@ -429,25 +463,34 @@ ReleaseCanceled ==
         /\ UNCHANGED <<cancelled, gen, wpc, werr, queue, pending, wakeTok, shut,
                        cur, mode, modelFreed>>
 
-\* continueStartSlot: "ok" hands the resources over and the slot runs;
-\* "early" fails before the hand-over (waitForPendingDecode), "late" after
-\* it (applyContextTokenBudget, IMC restore).
-StartOutcomes == {"ok"} \cup (IF StartCanFail THEN {"early", "late"} ELSE {})
-
-\* processBatch, admitBatch: resumeMediaSetup.  For each slot whose done
-\* is closed: ready = true; then finishSlot on the job's ctx.Err() or
-\* setup.err, else continueStartSlot.
+\* resumeMediaSetup observes done, checks cancellation and worker error,
+\* then applies the IMC budget before any restore in continueStartSlot.
+\* Ordinary preparation has no setup.media and checks its budget later.
 ResumeMediaSetup ==
     LET R == {k \in Slots : sjob[k] # NoJob /\ ms[k] = "unready" /\ Done(sjob[k])}
+        reject(j) == cancelled[j] \/ werr[j] \/
+                     (physical[j] # 0 /\ physical[j] + TailTokens >= ContextWindow)
+        F == {k \in R : reject(sjob[k])}
     IN  /\ epc = "resume"
+        /\ ReleaseSlots(F, [k \in F |-> IF cancelled[sjob[k]] THEN "cancel" ELSE "err"], held)
+        /\ sjob' = [k \in Slots |-> IF k \in F THEN NoJob ELSE sjob[k]]
+        /\ ms' = [k \in Slots |-> IF k \in F THEN "nil"
+                                  ELSE IF k \in R THEN "checked" ELSE ms[k]]
+        /\ epc' = IF R = F THEN "fill" ELSE "continue"
+        /\ UNCHANGED <<cancelled, gen, wpc, werr, queue, pending, wakeTok, shut,
+                       cur, mode, modelFreed>>
+
+\* continueStartSlot: "early" fails before transfer (waitForPendingDecode,
+\* IMC restore), "late" afterwards (e.g. the ordinary startSlotMedia budget).
+StartOutcomes == {"ok"} \cup (IF StartCanFail THEN {"early", "late"} ELSE {})
+
+ContinueStartSlot ==
+    LET R == {k \in Slots : ms[k] = "checked"}
+    IN  /\ epc = "continue"
         /\ \E choice \in [R -> StartOutcomes] :
-             LET out(k) == IF cancelled[sjob[k]] THEN "cancel"
-                           ELSE IF werr[sjob[k]] THEN "err"
-                           ELSE choice[k]
-                 F  == {k \in R : out(k) # "ok"}
-                 TJ == {sjob[k] : k \in {x \in R : out(x) \in {"ok", "late"}}}
-             IN  /\ ReleaseSlots(F, [k \in F |-> IF out(k) = "cancel" THEN "cancel" ELSE "err"],
-                                 HandOver(held, TJ))
+             LET F  == {k \in R : choice[k] # "ok"}
+                 TJ == {sjob[k] : k \in {x \in R : choice[x] # "early"}}
+             IN  /\ ReleaseSlots(F, [k \in F |-> "err"], HandOver(held, TJ))
                  /\ sjob' = [k \in Slots |-> IF k \in F THEN NoJob ELSE sjob[k]]
                  /\ ms' = [k \in Slots |-> IF k \in F THEN "nil"
                                            ELSE IF k \in R THEN "ready" ELSE ms[k]]
@@ -496,7 +539,7 @@ FillSlots ==
         /\ pending' = R.rem
         /\ queue' = <<>>
         /\ epc' = "decode"
-        /\ UNCHANGED <<cancelled, gen, werr, setupCancel, held, localFree, nfree, ctxFree,
+        /\ UNCHANGED <<cancelled, gen, werr, setupCancel, physical, held, localFree, nfree, ctxFree,
                        wakeTok, shut, cur, mode, modelFreed>>
 
 \* processBatch after admission: stageGeneration (a cancelled job is
@@ -586,10 +629,10 @@ DrainQueue ==
                        cur, mode, modelFreed>>
 
 -----------------------------------------------------------------------------
-WorkerStep(j) == WBitmap(j) \/ WTokenize(j) \/ WCleanup(j) \/ WClose(j) \/ WWake(j)
+WorkerStep(j) == WBitmap(j) \/ WTokenize(j) \/ WResult(j) \/ WCleanup(j) \/ WClose(j) \/ WWake(j)
 
 LoopStep ==
-    \/ Top \/ Arm \/ Idle \/ ReleaseCanceled \/ ResumeMediaSetup \/ FillSlots
+    \/ Top \/ Arm \/ Idle \/ ReleaseCanceled \/ ResumeMediaSetup \/ ContinueStartSlot \/ FillSlots
     \/ Decode \/ Drain \/ FinishAll \/ Join \/ DrainQueue
 
 Next ==
@@ -627,13 +670,23 @@ SlotHeldWhileWorking ==
 
 \* The loop marks a setup ready only after it has seen done.
 ReadyMeansDone ==
-    \A k \in Slots : ms[k] = "ready" => Done(sjob[k])
+    \A k \in Slots : ms[k] \in {"checked", "ready"} => Done(sjob[k])
+
+\* Only a successful result may reach restore. The IMC prefix must still
+\* leave space for the entire tail and at least one output. Both resources
+\* stay in setup until transferred together to the slot.
+HandoffSafe ==
+    \A k \in Slots : ms[k] \in {"checked", "ready"} =>
+        LET j == sjob[k] IN
+        /\ ~werr[j]
+        /\ physical[j] # 0 => ContextWindow - physical[j] > TailTokens
+        /\ \A r \in Kinds : held[j][r] = (IF ms[k] = "checked" THEN {"setup"} ELSE {"slot"})
 
 \* Rule 3.  Each resource has one owner at a time and is freed at most once.
 OneOwner ==
     \A j \in Jobs : \A r \in Kinds :
         /\ Cardinality(held[j][r]) <= 1
-        /\ "worker" \in held[j][r] => wpc[j] \in {"tokenize", "cleanup"}
+        /\ "worker" \in held[j][r] => wpc[j] \in {"tokenize", "result", "cleanup"}
 
 \* Job identities are single-use, so each resource is allocated zero or
 \* one time. Dropping a pointer is not a free, and hand-over is not an allocation.

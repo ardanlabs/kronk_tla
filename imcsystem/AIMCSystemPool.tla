@@ -10,9 +10,7 @@ JobOwnership ==
             /\ r.pc = "idle" => r = IdleJob
             /\ r.pc # "idle" => r.pre \in Prefixes
             /\ r.pc = "queued" /\ ~r.pinned => r.kind = "build" /\ r.ent = NoEntry
-            /\ r.pinned <=> r.kind = "restore"
             /\ r.pinned => r.ent \in Entries
-            /\ r.pc \in RestorePCs => r.pinned
             /\ r.pc \in BuildPCs =>
                 /\ r.kind = "build"
                 /\ r.ent \in Entries
@@ -33,6 +31,8 @@ Safety ==
     /\ PinnedProtected
     /\ PinnedStable
     /\ PinsCounted
+    /\ RestoreOwnsPin
+    /\ ClosedUnowned
     /\ MarkerOwned
     /\ MarkerClean
     /\ OneBuilderPerPrefix

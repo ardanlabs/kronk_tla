@@ -20,7 +20,7 @@ Deltas == {<<>>, <<"delta">>, <<"delta", "delta">>}
 Buffers == Deltas \cup {Append(q, e) : q \in Deltas, e \in {"final", "err"}}
 
 Domains ==
-    /\ jpc \in [Jobs -> {"new", "submit", "select", "queued", "pending", "slot", "closed"}]
+    /\ jpc \in [Jobs -> {"new", "prepare", "submit", "select", "queued", "pending", "slot", "closed"}]
     /\ cancelled \in [Jobs -> BOOLEAN]
     /\ ch \in [Jobs -> Singles(Events)]
     /\ pend \in [Jobs -> Deltas]
@@ -63,7 +63,7 @@ Delivery ==
         /\ Len(pend[j]) <= delta[j]
         /\ jpc[j] # "slot" => ch[j] = <<>> /\ pend[j] = <<>>
         /\ jpc[j] \notin {"slot", "closed"} => term[j] = 0
-        /\ jpc[j] = "closed" => closes[j] = 1
+        /\ jpc[j] = "closed" => closes[j] = (IF j \in EmptyPrompts THEN 0 ELSE 1)
         /\ result[j] = "ok" => jpc[j] = "closed"
     /\ \A s \in Slots : LET j == sjob[s] IN
         /\ j # NoJob => sactive[s] \/ sdeliv[s]
@@ -102,6 +102,7 @@ IndInv ==
     /\ IdleSlotIsClean /\ ResidentOnlyAfterSuccess /\ FailedDecodeFailsAll
     /\ ClosedOnce /\ NoSendAfterClose /\ WorkerMatchesSlot
     /\ OneTerminal /\ TerminalBeforeClose /\ SuccessWasDelivered
+    /\ EmptyRejected
     /\ StreamsCounted /\ NothingHeldAtClose /\ QuiescentHoldsNothing
     /\ SubmitBarrier /\ StopLeavesNothing
 =============================================================================

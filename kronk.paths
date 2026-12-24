@@ -5,30 +5,40 @@
 pool sdk/pool/engine
 pool sdk/kronk/kronk.go
 pool sdk/kronk/admission.go
+pool sdk/kronk/internal/drain
 pool go.mod
 
 admission sdk/kronk/admission.go
 admission sdk/kronk/concurrency.go
+admission sdk/kronk/response_stream.go
 admission sdk/kronk/kronk.go
+admission sdk/kronk/internal/drain
 admission sdk/kronk/model/model.go
 admission sdk/kronk/model/chat.go
+admission sdk/kronk/model/batchgen_finish.go
 
 lifecycle sdk/pool/engine
 lifecycle go.mod
 lifecycle sdk/kronk/pool
 lifecycle sdk/kronk/admission.go
 lifecycle sdk/kronk/concurrency.go
+lifecycle sdk/kronk/response_stream.go
 lifecycle sdk/kronk/kronk.go
+lifecycle sdk/kronk/internal/drain
 lifecycle sdk/kronk/model/model.go
+lifecycle sdk/kronk/model/lora.go
 lifecycle sdk/kronk/model/chat.go
 lifecycle sdk/kronk/model/batchgen_engine.go
 lifecycle sdk/kronk/model/batchgen_shutdown.go
 lifecycle sdk/kronk/model/batchgen_finish.go
 
 batch sdk/kronk/model/chat.go
+batch sdk/kronk/model/model.go
 batch sdk/kronk/model/prompts.go
+batch sdk/kronk/model/caching_imc_tokens.go
 batch go.mod
 batch sdk/kronk/model/batchgen_engine.go
+batch sdk/kronk/model/batchgen_resident.go
 batch sdk/kronk/model/batchgen_schedule.go
 batch sdk/kronk/model/batchgen_finish.go
 batch sdk/kronk/model/batchgen_delivery.go
@@ -40,19 +50,26 @@ batch sdk/kronk/model/batchgen_prefill_text.go
 
 batchseq sdk/kronk/model/batchseq_engine.go
 batchseq sdk/kronk/model/batchseq_plan.go
+batchseq sdk/kronk/model/decision_engine.go
+batchseq sdk/kronk/model/decision_protocol.go
+batchseq sdk/kronk/model/decision_schedule.go
 batchseq sdk/kronk/model/decision_scheduler.go
-batchseq sdk/kronk/model/pool.go
+batchseq sdk/kronk/internal/drain
 batchseq sdk/kronk/model/embed.go
 batchseq sdk/kronk/model/rerank.go
 batchseq sdk/kronk/model/model.go
 
 speech sdk/kronk/speech.go
+speech sdk/kronk/internal/drain
 speech sdk/kronk/model/speech.go
 speech sdk/kronk/model/speech_engine.go
 speech sdk/kronk/model/internal/speech
 speech sdk/kronk/model/model.go
 
+media go.mod
+media sdk/kronk/model/media_bitmap.go
 media sdk/kronk/model/caching_imc_media.go
+media sdk/kronk/model/caching_imc_media_tokens.go
 media sdk/kronk/model/batchgen_slot_start.go
 media sdk/kronk/model/batchgen_engine.go
 media sdk/kronk/model/model.go
@@ -63,10 +80,16 @@ media sdk/kronk/model/batchgen_finish.go
 media sdk/kronk/model/batchgen_shutdown.go
 
 imc go.mod
+imc sdk/kronk/imc
+imc sdk/kronk/modelprofile/profile.go
+imc sdk/kronk/modelprofile/arch/resolve.go
+imc sdk/kronk/modelprofile/arch/nemochonk.go
 imc sdk/kronk/model/chat.go
 imc sdk/kronk/model/prompts.go
 imc sdk/kronk/model/prompt_plan.go
 imc sdk/kronk/model/batchgen_slot.go
+imc sdk/kronk/model/batchgen_resident.go
+imc sdk/kronk/model/batchgen_resident_recovery.go
 imc sdk/kronk/model/caching.go
 imc sdk/kronk/model/caching_imc.go
 imc sdk/kronk/model/caching_imc_hash.go
@@ -86,6 +109,15 @@ imc sdk/kronk/model/dflash2_runtime_hooks.go
 imc sdk/kronk/model/internal/speculation/dflash2
 imc sdk/kronk/model/batchgen_slot_start.go
 
+imcsystem go.mod
+imcsystem sdk/kronk/internal/drain
+imcsystem sdk/kronk/model/model.go
+imcsystem sdk/kronk/model/chat.go
+imcsystem sdk/kronk/model/batchgen_slot.go
+imcsystem sdk/kronk/model/batchgen_finish.go
+imcsystem sdk/kronk/model/batchgen_imc_prepare.go
+imcsystem sdk/kronk/model/batchgen_media_prepare.go
+imcsystem sdk/kronk/model/caching_imc_media_tokens.go
 imcsystem sdk/kronk/model/caching_imc_system.go
 imcsystem sdk/kronk/model/caching_imc_tokens.go
 imcsystem sdk/kronk/model/imc_checkpoint.go

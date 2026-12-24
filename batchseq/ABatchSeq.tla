@@ -9,7 +9,7 @@ EmptyRow == <<0, 0>>
 \* either a second fits or two successive deferrals end the schedule.
 ASSUME MaxSeq = 2 /\ Cardinality(Requests) = 2 /\ QueueDepth = 1
 
-Done(p, n, e, d, b) == {[entries |-> e, remaining |-> p, next |-> n]}
+Done(p, n, e, d, b) == {[entries |-> e, remaining |-> d \o p, next |-> n]}
 Third(p, n, e, d, b) == PlanStep(Done, p, n, e, d, b)
 Second(p, n, e, d, b) == PlanStep(Third, p, n, e, d, b)
 Plans(p, n, e, d, b) == PlanStep(Second, p, n, e, d, b)
@@ -22,7 +22,8 @@ UpToTwo(S) == {<<>>} \cup {<<x>> : x \in S} \cup {<<x, y>> : x, y \in S}
 \* Each call submits at most once. A partially scheduled job may still be
 \* active, but neither active nor staged jobs can also be in the queue.
 Jobs ==
-    /\ Len(queue) <= QueueDepth
+    /\ Len(queue) <= QueueCap
+    /\ Cardinality(Range(queue)) = Len(queue)
     /\ Cardinality(Range(active)) = Len(active)
     /\ Range(queue) \cap (Range(active) \cup EntryJobs) = {}
     /\ \A r \in Range(queue) \cup Range(active) \cup EntryJobs :
@@ -36,34 +37,27 @@ Jobs ==
                  r \in Range(queue) \cup Range(active) \cup EntryJobs
 
 Ownership ==
-    /\ (runtime = "pool") <=> (epc = "off")
-    /\ epc = "off" => queue = <<>>
-    /\ epc \in {"off", "recv", "term", "termWait", "exited"} => active = <<>>
+    /\ epc \in {"recv", "termFlag", "term", "termWait", "exited"} => active = <<>>
     /\ epc \notin {"chk", "eval", "store", "finish"} => entries = <<>>
     /\ epc \in {"termWait", "exited"} => ~accepting
     /\ epc = "exited" => submitters = 0
-    /\ \A r \in Requests :
-          /\ pc[r] \in {"submit", "enqueue", "enqOk", "wait"} => runtime = "batchseq"
-          /\ pc[r] \in {"acquire", "decode", "read", "release"} => runtime = "pool"
-          /\ pc[r] \in {"decode", "read"} => 1 <= next[r] /\ next[r] <= len[r]
-          /\ pc[r] = "read" => kv[held[r]] = <<r, next[r]>>
+    /\ epc \in {"termFlag", "term"} => stopped \/ termErr = "decode"
 
 Shutdown ==
     /\ ctxFreed <=> upc = "done"
-    /\ unloaded <=> upc \notin {"idle", "failed"}
+    /\ batchFreed <=> upc \in {"free", "done"}
+    /\ unloaded <=> upc # "idle"
+    /\ stopped => unloaded
     /\ shutClosed \/ upc \in {"closeAdm", "closeShut"} => stopped
-    /\ upc = "free" => \A r \in Requests : pc[r] \in {"idle", "opAdd", "opChk", "done"}
-    /\ runtime = "batchseq" /\ upc \in {"streams", "free"} => batchFreed
+    /\ upc = "freeBatch" => \A r \in Requests : pc[r] \in {"idle", "opAdd", "opChk", "done"}
 
-\* A pool read has all previous rows. In the engine, next counts both
-\* stored rows and the current schedule, up to the Store step.
+\* next counts both stored rows and the current schedule, up to Store.
 Progress ==
     /\ \A i \in DOMAIN entries : entries[i][2] <= next[entries[i][1]]
     /\ \A r \in Requests :
           /\ res[r] = "stopped" => stopped \/ ~accepting
           /\ \A k \in 1..MaxItems :
                 /\ k > len[r] => outs[r][k] = NoRow
-                /\ pc[r] \in {"decode", "read"} /\ k < next[r] => outs[r][k] = <<r, k>>
                 /\ r \in Range(active) \cup EntryJobs /\ ~cancelled[r] /\ k <= next[r]
                    => outs[r][k] = <<r, k>> \/ (epc # "finish" /\ <<r, k>> \in Range(entries))
 
@@ -86,8 +80,10 @@ IndInv ==
     /\ ExitAnswersAll
     /\ SubmittersMatch
     /\ StreamsMatch
-    /\ PoolExclusive
+    /\ FatalStopsWork
     /\ QuiescentClean
+    /\ StopMeansExited
     /\ NoUseAfterFree
     /\ UnloadMeansIdle
+    /\ LoadedMeansRunning
 =============================================================================

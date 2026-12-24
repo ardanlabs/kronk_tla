@@ -24,7 +24,13 @@ ResourcesAccounted ==
         /\ jpc[j] \in {"idle", "queued", "pending"} => wpc[j] = "none" /\ allocated[j] = {}
         /\ wpc[j] = "bitmap" => allocated[j] = {"context"}
         /\ wpc[j] = "tokenize" => allocated[j] = {"context", "bitmap"}
+        /\ wpc[j] = "result" =>
+            /\ ~werr[j] => allocated[j] = Resources
+            /\ "chunks" \in allocated[j] => held[j]["chunks"] = held[j]["bitmap"]
         /\ wpc[j] = "cleanup" => werr[j]
+        /\ wpc[j] \in {"close", "wake", "exited"} /\ ~werr[j] /\
+           (\E k \in Slots : sjob[k] = j /\ ms[k] = "unready") =>
+              \A r \in Kinds : held[j][r] = {"setup"}
 
 DrainState ==
     /\ epc \in {"finAll", "join"} => \A k \in Slots : k < cur => sjob[k] = NoJob
@@ -39,7 +45,7 @@ IndInv ==
     /\ localFree \in [Jobs -> [Kinds -> 0..1]]
     /\ nfree \in [Jobs -> [Kinds -> 0..1]]
     /\ StateTypes
-    /\ NoFreeWhileTouching /\ SlotHeldWhileWorking /\ ReadyMeansDone
+    /\ NoFreeWhileTouching /\ SlotHeldWhileWorking /\ ReadyMeansDone /\ HandoffSafe
     /\ OneOwner /\ NoDoubleFree /\ EndedMeansReleased /\ SlotsConsistent /\ ExitClean
     /\ QueueState /\ ResourcesAccounted /\ DrainState
 =============================================================================

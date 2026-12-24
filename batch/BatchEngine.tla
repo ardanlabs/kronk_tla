@@ -4,10 +4,10 @@
 (* the request queue, slot ownership, cancellation, finish, delivery to a  *)
 (* slow consumer, and stop.  The code is batchgen_engine.go,               *)
 (* batchgen_schedule.go, batchgen_finish.go, batchgen_delivery.go and      *)
-(* batchgen_shutdown.go, plus Model.chatStreaming (with the deferred       *)
-(* function of its goroutine) and submitToBatchEngine in chat.go.  Manual  *)
-(* sections 20.5.3 and 20.5.4 state the rules; the invariants at the end   *)
-(* of this file are those rules.                                           *)
+(* batchgen_shutdown.go, plus Model.chatStreaming, prepareTextBudget and   *)
+(* submitToBatchEngine in chat.go and active operations in model.go.       *)
+(* Text prefill follows batchgen_slot_start.go and batchgen_prefill_text.go. *)
+(* Manual sections 20.5.3 and 20.5.4 state the rules checked below.        *)
 (*                                                                         *)
 (* The engine loop is one goroutine.  The other goroutines are the         *)
 (* callers that submit, the caller of stop, one delivery worker for each   *)
@@ -45,7 +45,7 @@
 (* response that follows the final one when include_usage is set (it can  *)
 (* park a slot whose final response has already gone out, and a cancel    *)
 (* while it waits makes completeSlot count the job as failed); the         *)
-(* forwarding goroutine wrapChannelForLogging adds with insecure logging   *)
+(* forwarding goroutine chatChannels adds with insecure logging            *)
 (* (a second buffer between job.ch and the caller); a generation slot      *)
 (* that stageGeneration leaves out of a full batch (deferred-nbatch); a    *)
 (* second caller of stop, which only waits for loopDone; how many          *)
@@ -65,8 +65,9 @@
 (* release do nothing); the steps of IMC preparation and of                *)
 (* finishStartSlot, except that they can fail a prefilling slot;           *)
 (* output-free decodes that are still in flight when the next step starts  *)
-(* (waitForPendingDecode); which free slot fillSlots prefers               *)
-(* (matchResident); a failed prepareChat, which never reaches the engine;  *)
+(* (waitForPendingDecode); selectIdleSlot's ranking by reusable prefix,    *)
+(* continuation, empty slot, then first available (all choices here must  *)
+(* pass slotAvailable); prepareChat failures other than empty text;         *)
 (* the timeout of the context given to stop; and Model.Unload after stop   *)
 (* returns (admission covers it).  The stream buffer is ChanCap, not       *)
 (* 32.                                                                     *)
@@ -99,7 +100,7 @@ CONSTANTS
     \* @type: Bool;
     DecodeCanFail,  \* TRUE: the shared llama decode can fail
     \* @type: Set(Str);
-    EmptyPrompts,   \* text jobs with a non-nil, zero-length prefillTokens
+    EmptyPrompts,   \* text jobs whose complete render tokenizes to zero tokens
     \* @type: Set(Str);
     Stuck           \* jobs whose consumer may stop reading and never cancel
 
@@ -115,7 +116,7 @@ ASSUME /\ QueueCap \in Nat \ {0}
 VARIABLES
     \* One request.
     \* @type: Str -> Str;
-    jpc,          \* jpc[j]: where job j is
+    jpc,          \* "closed" means request ended, including a synchronous rejection
     \* @type: Str -> Bool;
     cancelled,    \* cancelled[j]: job.ctx is done
     \* @type: Str -> Seq(Str);
@@ -203,7 +204,7 @@ Events == {"delta", "final", "err"}
 Range(q) == {q[i] : i \in DOMAIN q}
 
 TypeOK ==
-    /\ jpc \in [Jobs -> {"new", "submit", "select", "queued", "pending", "slot", "closed"}]
+    /\ jpc \in [Jobs -> {"new", "prepare", "submit", "select", "queued", "pending", "slot", "closed"}]
     /\ cancelled \in [Jobs -> BOOLEAN]
     /\ ch \in [Jobs -> Seq(Events)]
     /\ \A j \in Jobs : Len(ch[j]) <= ChanCap
@@ -349,7 +350,7 @@ ReleaseSlot(s, j, delivered, sent) ==
             /\ wbuf' = [wbuf EXCEPT ![s] = <<>>]
             /\ derr' = [derr EXCEPT ![s] = "none"]
        ELSE UNCHANGED workVars
-    \* activeStreams.Add(-1), then close(job.ch)
+    \* endActiveOperation, then close(job.ch)
     /\ streams' = streams - 1
     /\ closes' = [closes EXCEPT ![j] = @ + 1]
     /\ jpc' = [jpc EXCEPT ![j] = "closed"]
@@ -380,15 +381,33 @@ Skip == UNCHANGED <<chanVars, acctVars, slotVars, workVars>>
 -----------------------------------------------------------------------------
 (* Callers. *)
 
-\* Model.chatStreaming: activeStreams.Add(1) and prepareChat, which may
-\* reserve an IMC session.  Every job holds a reservation here; a job without
-\* one behaves the same with the release steps doing nothing.
+\* Model.chatStreaming: a successful beginActiveOperation. Unload closes
+\* model admission before calling stop. Fold the double check into entry:
+\* a refused call cannot prepare or submit, and rolls back any increment.
 Start(j) ==
     /\ jpc[j] = "new"
-    /\ jpc' = [jpc EXCEPT ![j] = "submit"]
+    /\ ~stopped
+    /\ jpc' = [jpc EXCEPT ![j] = "prepare"]
     /\ streams' = streams + 1
-    /\ resv' = [resv EXCEPT ![j] = "held"]
-    /\ UNCHANGED <<chanVars, closes, result, delta, cancelled, slotVars, workVars,
+    /\ UNCHANGED <<chanVars, closes, resv, result, delta, cancelled, slotVars, workVars,
+                   queueVars, epc, todo, assembling, rows, wake, stopVars>>
+
+\* prepareChat uses the complete render even on an IMC fallback. An empty
+\* tokenization reserves no session (processIMCTokenPlan). prepareTextBudget
+\* returns ErrInvalidRequest before chatChannels or submit; the caller's
+\* defer ends the active operation. For accepted jobs model a reservation
+\* throughout; without one, the same release calls are no-ops.
+PrepareTextBudget(j) ==
+    /\ jpc[j] = "prepare"
+    /\ IF j \in EmptyPrompts
+       THEN /\ jpc' = [jpc EXCEPT ![j] = "closed"]
+            /\ result' = [result EXCEPT ![j] = "err"]
+            /\ streams' = streams - 1
+            /\ UNCHANGED resv
+       ELSE /\ jpc' = [jpc EXCEPT ![j] = "submit"]
+            /\ resv' = [resv EXCEPT ![j] = "held"]
+            /\ UNCHANGED <<streams, result>>
+    /\ UNCHANGED <<chanVars, closes, delta, cancelled, slotVars, workVars,
                    queueVars, epc, todo, assembling, rows, wake, stopVars>>
 
 \* batchEngine.submit: admissionMu.RLock and the check of stopped.  A caller
@@ -795,7 +814,7 @@ Next ==
     \/ StopBegin
     \/ StopStep
     \/ \E s \in Slots : Deliver(s)
-    \/ \E j \in Jobs : \/ Start(j) \/ SubmitEnter(j) \/ SubmitSelect(j)
+    \/ \E j \in Jobs : \/ Start(j) \/ PrepareTextBudget(j) \/ SubmitEnter(j) \/ SubmitSelect(j)
                        \/ Cancel(j) \/ Read(j)
 
 \* Code that has started keeps running.  New requests, cancellation and the
@@ -805,7 +824,7 @@ Fairness ==
     /\ WF_vars(CtxWake)
     /\ WF_vars(StopStep)
     /\ \A s \in Slots : WF_vars(Deliver(s))
-    /\ \A j \in Jobs : WF_vars(SubmitEnter(j) \/ SubmitSelect(j))
+    /\ \A j \in Jobs : WF_vars(PrepareTextBudget(j) \/ SubmitEnter(j) \/ SubmitSelect(j))
     \* 20.5.3: "A consumer that stops reading must signal cancellation so a
     \* blocked send cannot strand the operation."  A consumer that keeps this
     \* rule reads what is in its stream for as long as it has not cancelled.
@@ -929,10 +948,18 @@ TerminalBeforeCloseOnStop ==
 \* A job the engine counts as a success had its final response delivered.
 SuccessWasDelivered == \A j \in Jobs : result[j] = "ok" => term[j] = 1
 
+\* No channel, reservation or batch work for an empty text prompt. Keep
+\* addPrefillChunk's zero-row path in Stage so bypassing this check also
+\* reproduces the original progress failure.
+EmptyRejected ==
+    \A j \in EmptyPrompts :
+        /\ jpc[j] \in {"new", "prepare", "closed"}
+        /\ jpc[j] = "closed" => result[j] = "err"
+        /\ resv[j] = "none" /\ closes[j] = 0 /\ term[j] = 0
+
 \* 20.5.3: "Release each owned permit, counter, reservation and worker
-\* exactly once, including early errors."  The stream counter is the number
-\* of jobs between chatStreaming and the close of their stream, so it is
-\* lowered once for each, never twice and never before the job is done.
+\* exactly once, including early errors." Count from beginActiveOperation
+\* until synchronous rejection or release immediately before stream close.
 StreamsCounted ==
     streams = Cardinality({j \in Jobs : jpc[j] \notin {"new", "closed"}})
 
@@ -975,8 +1002,8 @@ DecodeFailureSparesOthers ==
 StuckHoldAll ==
     \A s \in Slots : sdeliv[s] /\ worker[s] = "run" /\ sjob[s] \in Stuck
 
-\* Every submitted job ends with its stream closed, if its consumer reads or
-\* cancels.  A job in Stuck that stays parked on one slot for ever does not
+\* Every started job ends synchronously or with its stream closed, if its
+\* consumer reads or cancels. A job in Stuck parked forever does not
 \* prevent this while another slot exists: a slow consumer does not block
 \* the other slots.
 JobTerminates ==

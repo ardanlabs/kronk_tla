@@ -4,8 +4,8 @@ TLA+ models of the concurrent parts of [Kronk](https://github.com/ardanlabs/kron
 including its audio (Bucky) and image (Malina) SDKs. New TLA+ work for any of
 the three belongs here, not in the Kronk repository.
 
-Each directory holds a small model of one piece of concurrent Go code, written
-in [TLA+](https://lamport.azurewebsites.net/tla/tla.html). A model lists the
+The 11 subsystem directories contain 20 behavioral models written in
+[TLA+](https://lamport.azurewebsites.net/tla/tla.html). A model lists the
 steps each goroutine can take and the rules that must always hold. The TLC
 checker then tries every order in which those steps can interleave and prints
 the exact sequence of steps that breaks a rule, if one exists.
@@ -113,10 +113,10 @@ which states the rules the models check.
 | Directory   | Go code                                                                       | Manual         |
 | ----------- | ----------------------------------------------------------------------------- | -------------- |
 | `pool`      | `sdk/pool/engine`: acquire, reserve, load, evict, shutdown                    | 20.5.2, 20.5.3 |
-| `admission` | `sdk/kronk`: request admission and `Unload`                                   | 20.5.3         |
+| `admission` | `sdk/kronk`: permit handoff, stream draining, cancellation and `Unload`        | 20.5.3         |
 | `lifecycle` | Pool eviction, `Kronk.Unload`, `Model.Unload` and engine stop, end to end     | 20.5.2–20.5.4  |
 | `batch`     | `sdk/kronk/model/batchgen_*.go`: queue, slots, delivery, stop                 | 20.5.3, 20.5.4 |
-| `batchseq`  | `sdk/kronk/model`: embedding and rerank scheduling                            | 20.5.5         |
+| `batchseq`  | `sdk/kronk/model`: embedding, rerank and Decision scheduling                  | 20.5.5         |
 | `speech`    | `sdk/kronk/model/speech_engine.go`: submit, claim, stop                       | 20.5.3         |
 | `media`     | `sdk/kronk/model/batchgen_media_prepare.go`: the worker and who frees what    | 20.5.4         |
 | `imc`       | `sdk/kronk/model/caching_imc*.go`: session reservation, publication, rollback | 20.6.1         |
@@ -207,9 +207,10 @@ The runner prints each result and exits nonzero if any check fails. It
 reads the constants from the named config. Each proof module selects its
 safety rules explicitly. When adding a TLC invariant, include it in the
 corresponding proof or check it separately with `induction+rules`. For
-`SPECIFICATION Spec` it checks `Init` and `Next` directly. TLC still checks
-fairness, liveness, deadlocks, historical traces and rules using `ENABLED`,
-such as `CanRetryUnload` and `InitRetryable`.
+`SPECIFICATION Spec` it checks `Init` and `Next` directly. For `CallbackGate`'s
+`Run` it checks `Begin` and `Transition`. TLC still checks fairness, liveness,
+deadlocks, historical traces and rules using `ENABLED`, such as
+`CanRetryUnload` and `InitRetryable`.
 
 - **Induction** checks that `Init` establishes `IndInv` and that every
   `Next` step preserves it. `IndInv` includes the safety rules or implies
@@ -220,9 +221,9 @@ such as `CanRetryUnload` and `InitRetryable`.
 - **Bounded checks** start from the scenario's initial states. A pass only
   covers the reported number of transitions. Two searches restrict the
   schedule. `ColdLoadCap` pauses one load before publication while another
-  tries to load. `SpeechOutput` cancels a caller between the output read and
-  error classification, then submits a second job. TLC checks both scenarios
-  without those scheduling restrictions.
+  tries to load. `SpeechOutput` cancels a caller after a fatal output read
+  and queues a second job before the loop handles the error. TLC checks both
+  scenarios without those scheduling restrictions.
 
 ## Reading a failure
 
@@ -260,34 +261,44 @@ Reproduced against Kronk and filed:
 | A partial PCM sample survived a stream reset                        | `bucky`: `FreshFrame`           | Fixed [#1313](https://github.com/ardanlabs/kronk/issues/1313) |
 | A media worker rendered a different prefix from the validated plan  | `imc`: `PublishedConsistent`    | Fixed [#1314](https://github.com/ardanlabs/kronk/issues/1314) |
 | Rejected loads lost their reservation when cleanup failed           | `lifecycle`: `ReservationCoversNative` | Fixed [#1315](https://github.com/ardanlabs/kronk/issues/1315) |
-| An empty rendered prompt makes no progress before the deadline      | `batch`: `JobTerminates`        | [#1318](https://github.com/ardanlabs/kronk/issues/1318)       |
-| A callback unloading another handle waits past the request deadline | `malina`: `RequestEnds`         | [#1319](https://github.com/ardanlabs/kronk/issues/1319)       |
-| Retrying a cancelled append saves the previous DFlash2 draft with a longer target | `imc`: `SavedPair` | [#1320](https://github.com/ardanlabs/kronk/issues/1320) |
+| An empty rendered prompt made no progress before the deadline       | `batch`: `JobTerminates`        | Fixed [#1318](https://github.com/ardanlabs/kronk/issues/1318) |
+| A callback unloading another handle waited past the request deadline | `malina`: `RequestEnds`        | Fixed [#1319](https://github.com/ardanlabs/kronk/issues/1319) |
+| Retrying a cancelled append saved the previous DFlash2 draft with a longer target | `imc`: `SavedPair` | Fixed [#1320](https://github.com/ardanlabs/kronk/issues/1320) |
 
-The regression checks for [Kronk PR #1316](https://github.com/ardanlabs/kronk/pull/1316)
-run in ordinary CI. A failed unload can be retried without reopening admission.
-An eviction that restores such a handle can still leave an unusable cache
-entry. `CacheHoldsUsable` tracks that separate case.
+`Unload` closes admission before waiting for callers it has already counted.
+Those callers can finish while the handle drains. A timeout during this wait
+reopens admission. Once model cleanup starts, a failure permits only another
+cleanup attempt. The pool can retain the closed handle and its reservation
+for that retry. `GetExisting` can still see the handle (`CacheHoldsUsable`).
+`Acquire` must check readiness before returning it (`AcquireReady`).
 
-Three focused checks still need a reproduction with unmodified dependencies.
-`ExpiryRace` required pausing Otter between its clock check and its deadline
-update. `CachedMalina` and `SpeechOutput` required injecting a native error.
-Ordinary cancellation did not trigger either error. These checks remain in
-normal CI alongside the reproduced cases.
+Three other scenarios originally needed controlled fault injection:
+`ExpiryRace` paused Otter between its clock check and its deadline update;
+`CachedMalina` and `SpeechOutput` injected native errors. Their model checks
+run in ordinary CI alongside the reproduced cases.
 
 | Config | Rule | Contract |
 | --- | --- | --- |
 | `ColdLoadCap` | `CapRespected` | An unpublished load already occupies an item slot. |
+| `Admission` | `PermitCoversNativeWork` | Even on cancellation or panic, the forwarder drains the source before returning its permit. |
+| `AdmissionLiveDrain` | `CancelledEntryEnds` | A cancelled caller can leave while another stream holds up unload, without relying on the unload deadline. |
+| `Bucky` | `CancelledHandoff` | If cancellation wins at the state handoff, return the state without starting a decode or stream. |
 | `InterruptedUnload` | `CanRetryUnload` | Cleanup can be retried after it times out. |
 | `LateJoin` | `NoRetiredResult` | An acquire started after successful invalidation cannot receive the unloaded handle. |
-| `ExpiryRace` | `FreshWait` | A deadline refresh cannot strand a caller waiting for eviction of the now-visible entry. Go bounds this wait at 60 seconds. |
-| `BatchEngineEmpty` | `JobTerminates` | If tokenization returns a non-nil empty slice, a job still finishes or fails. |
+| `ExpiryRace` | `FreshWait` | After a deadline refresh, the next 10 ms tick wakes the caller to retry the cache hit. Fixed in [#1334](https://github.com/ardanlabs/kronk/pull/1334). |
+| `BatchEngineEmpty` | `EmptyRejected`, `JobTerminates` | Reject an empty prompt before submission without needing cancellation or shutdown. |
 | `ResetPCM` | `FreshFrame` | After reset, a new PCM frame contains no byte from the previous session, even with an empty queue. |
 | `CachedMalina` | `NoDeadHit` | A same-ID cache hit cannot return a handle already closed by a native failure. |
 | `CallbackGate` | `RequestEnds` | A synchronous progress handler unloading a separate idle upscaler cannot block generation forever. |
 | `RenderIdentity` | `PublishedConsistent` | The media worker uses the validated prompt and media even when the clock advances. |
 | `DraftSave` | `SavedPair` | After cancellation and retry, a saved draft, if present, matches the target prefix. |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
+
+`DraftSave` covers a working session. Its draft snapshot completes independently
+of request cancellation once the target commits. The System prefix pool still
+uses the request context. `IMCSystemPoolKnown.cfg` retains the separate
+`DraftPaired` trace where cancellation can leave an older draft in a replaced
+entry. This trace needs a Go reproduction before treating it as a Kronk defect.
 
 Additional historical findings:
 
@@ -296,7 +307,6 @@ Additional historical findings:
 | A Bucky stream `Reset` can leave audio fed before it in the session after it           | `bucky`: `ResetIsolatesAudio`                        |
 | A failed eviction leaves a closed Malina handle in the pool's cache                    | `malina`: `FailedUnloadKeepsHandleOpen`              |
 | Failed eviction can restore a handle that rejects new requests                        | `lifecycle`: `CacheHoldsUsable`                      |
-| A cancelled request that arrives during an unload waits for the unload                 | `admission`: `CancelledEntryEnds`                    |
 | A stream closes without a terminal event on stop (direct `model.Model` callers only)   | `batch`: `TerminalBeforeCloseOnStop`                 |
 | Bucky `Reset` returns nil after a failed flush; a `Feed` that overlaps `Close` is lost | `bucky`: `ResetNilMeansApplied`, `NoAudioLeftBehind` |
 
@@ -304,8 +314,9 @@ Additional historical findings:
 
 Add the TLC runs to `RUNS` in `check.sh`, the symbolic checks to `apalache.sh`
 and the source paths, including shared dependencies, to `kronk.paths`. For a
-new directory, add it to the shared matrix in `.github/workflows/tla.yml`
-and skip the historical step for it if there are no historical traces.
+new directory, add it to the shared matrix in `.github/workflows/tla.yml`.
+Register historical traces in `KNOWN` in `check.sh`. CI runs that step only
+for directories containing a `*Known.cfg` file.
 Use `\* @type:` comments on constants and variables in the shared model.
 Keep proof-only predicates in the `A` module so both checkers use the same
 actions.

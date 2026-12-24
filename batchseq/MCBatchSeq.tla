@@ -19,8 +19,8 @@ Fairness ==
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
-\* Check the sequence-batch engine and the context-pool fallback in one run.
-BothRuntimes == {"batchseq", "pool"}
+\* Check both single-owner schedulers in one run.
+BothRuntimes == {"batchseq", "decision"}
 
 \* The sequence-batch engine only.
 EngineOnly == {"batchseq"}
@@ -31,9 +31,9 @@ FatalOnly == {"fatal"}
 \* Both branches of processLoop's error handling.
 FatalOrRetryable == {"fatal", "retryable"}
 
-\* The branch only a test evaluator reaches: the engine survives.
+\* A recoverable decision error or a test batchseq evaluator.
 RetryableOnly == {"retryable"}
 
-\* Requests and pool contexts are interchangeable.  Safety runs only.
-Symmetry == Permutations(Requests) \cup Permutations(Contexts)
+\* Requests are interchangeable. Safety runs only.
+Symmetry == Permutations(Requests)
 =============================================================================

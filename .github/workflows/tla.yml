@@ -49,7 +49,7 @@ jobs:
 
       # Check historical traces even when a new correctness check fails.
       - name: Known rules still fail
-        if: "!cancelled() && matrix.spec != 'imc' && matrix.spec != 'media'"
+        if: "!cancelled() && hashFiles(format('{0}/*Known.cfg', matrix.spec)) != ''"
         run: bash check.sh --known "${{ matrix.spec }}"
 
   apalache:

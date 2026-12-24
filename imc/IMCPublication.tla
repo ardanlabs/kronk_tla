@@ -31,20 +31,13 @@
 (* RenderIdentity.tla checks the assumption in SnapshotFill that a media   *)
 (* worker decodes the same prefix the planner validated.                   *)
 (*                                                                         *)
-(* The draft checkpoint (draftKVState) and pendingH are left out too,      *)
-(* though they are not written in the same step as the target bytes.       *)
-(* finishStartSlot runs snapshotDraftCheckpoint after the target Commit,   *)
-(* and it can fail on its own.  If the request is cancelled in between,    *)
-(* Prepare and every Reset after it refuse, and the session is published   *)
-(* with an empty pendingH over the draft bytes of an earlier prefix.       *)
-(* restoreDraftCheckpoint does not adopt such a pair; it clears the draft  *)
-(* and keeps the target.  MTP and DSpark need pendingH, and DFlash2 takes  *)
-(* the bytes only when they end at the restore position.  Between resets   *)
-(* (imcReserveRebuild clears both stores) a session's prefix only grows,   *)
-(* so draft bytes that end there were taken at the same prefix.  A stale   *)
-(* draft is therefore not adopted.  This clears the native sequence, not  *)
-(* the session's bytes.  DraftSave.tla checks whether a subsequent save    *)
-(* pairs those bytes with the right target.                                *)
+(* DraftSave.tla checks independent draft KV at publication and save.      *)
+(* After a working target Commit, finishStartSlot uses a non-cancellable   *)
+(* context for snapshotDraftCheckpoint, including its Reset on error.      *)
+(* The batch loop still holds the reservation. The System pool uses the    *)
+(* original context instead; see IMCSystemPool.tla. Storage here models    *)
+(* one compatible namespace: the projector schema and image token budget   *)
+(* in imcStorageFingerprint exclude incompatible records before import.    *)
 (*                                                                         *)
 (* Also left out, because no invariant here could tell them apart from     *)
 (* steps the model already has:                                            *)
@@ -80,7 +73,7 @@ CONSTANTS
     \* @type: Set(Bool);
     Persistence,        \* modes to check: FALSE is RAM only, TRUE has a store
     \* @type: Bool;
-    RollbackPoints,     \* TRUE: the architecture keeps rollback points
+    RollbackPoints,     \* imcRollbackEligible: profile and active backend permit rollback
     \* @type: Str;
     NoSession,
     \* @type: Str;
@@ -347,9 +340,10 @@ ResetDone(j) ==
                                      ELSE IdleJob]
         /\ UNCHANGED <<store, keys, next, loop, storage>>
 
-\* The request never reaches a slot: submit fails
-\* (releaseIMCReservationIfHeld), or it is cancelled in the queue or the
-\* engine shuts down (failJob).
+\* The request never reaches restore or prefill. chatStreaming releases a
+\* reservation on preparation or submission failure. failJob handles queue
+\* cancellation and shutdown. startSlot or resumeMediaSetup can also reject
+\* a prompt at the budget check, releasing via finishSlot before KV changes.
 Abandon(j) ==
     /\ job[j].pc = "queued"
     /\ Finish(j)
@@ -465,7 +459,11 @@ PrepAbort(j) ==
     /\ Finish(j)
     /\ UNCHANGED <<store, keys, next, loop, storage>>
 
-\* snapshotIMCRollback, at a chunk boundary before the last chunk.
+\* snapshotIMCRollback, at a text chunk boundary before the last chunk.
+\* RollbackPoints abstracts the profile's IMCRollback policy, the persistent
+\* cache gate and the drafter check (including CompanionMTPOnly). Media and
+\* DFlash2 never capture a point. Partial target, hidden and any independent
+\* MTP state form one capture: only a complete capture stages a boundary.
 \* imcStageRollback clears the session's rollbackPosition before the partial
 \* state is overwritten, and stages the new boundary on the request: the
 \* session offers no point until this request publishes.  The second case
@@ -759,6 +757,16 @@ NoUnusableLeftover ==
 \* State captured by a writer that never published must not become usable
 \* under a later writer's checkpoint.
 RollbackPaired == \A s \in Sessions : ses[s].rbpos => ses[s].rb = "paired"
+
+\* Unpublished partial state belongs to the writer that staged its boundary,
+\* including while the writer invalidates a failed full snapshot.
+StagedRollbackOwned ==
+    \A s \in Sessions : ses[s].rb = "mine" =>
+        \E j \in Owners(s) :
+            /\ job[j].rbst
+            /\ job[j].kind \in {"append", "rebuild"}
+            /\ job[j].pc \in {"prep", "committed", "snap", "pub",
+                              "invfail", "invfail2", "invcont", "invcont2"}
 
 \* imcFindStoredSession: "Do not fork a conversation that another slot or
 \* import already owns."  Two sessions never carry one stored identity.

@@ -33,8 +33,8 @@
 (* resource under the permit (the state), a stream has no context of its   *)
 (* own (only Close ends it), the permit is released by the worker itself   *)
 (* after its last native call, and Model.Unload has no wait of its own.    *)
-(* Three rules that the llama handle breaks hold here for that reason:     *)
-(* PermitCoversNativeWork, NoRequestAfterMarked and MarkedMeansFreed.      *)
+(* Bucky still holds shutdown while waiting for active users, unlike the   *)
+(* llama handle which closes admission and unlocks before draining.        *)
 (* (PermitCoversNativeWork holds by construction once StateUnderPermit     *)
 (* does: what makes it true in Go is that every native call returns        *)
 (* before releaseModel runs, stream.go release and the defer order in      *)
@@ -139,7 +139,7 @@ handleVars == <<hstate, flag, upc, expired, ures>>
 \* Requests that own a permit: admitted, and not yet at the receive in
 \* releaseModel.  An open stream is among them.
 Holders == {r \in Requests :
-               pc[r] \in {"state", "run", "start", "open", "stuck", "relS", "rel"}}
+               pc[r] \in {"state", "check", "run", "start", "open", "stuck", "relS", "rel"}}
 
 \* Requests between activeStreams.Add(1) and activeStreams.Add(-1).
 Counted == Holders \cup {r \in Requests : pc[r] \in {"wait", "dec"}}
@@ -167,7 +167,7 @@ TypeOK ==
     /\ upc \in {"idle", "wait", "model"}
     /\ expired \in BOOLEAN
     /\ ures \in {"none", "ok", "already", "busy"}
-    /\ pc \in [Requests -> {"idle", "enter", "wait", "state", "run", "start",
+    /\ pc \in [Requests -> {"idle", "enter", "wait", "state", "check", "run", "start",
                             "open", "stuck", "relS", "rel", "dec", "panicked"}]
     /\ shape \in [Requests -> {"sync", "multi", "stream"}]
     /\ st \in [Requests -> States \cup {NoState}]
@@ -335,9 +335,19 @@ StateAcquire(r) ==
     /\ \E s \in avail :
           /\ avail' = avail \ {s}
           /\ st' = [st EXCEPT ![r] = s]
-    /\ pc' = [pc EXCEPT ![r] = IF shape[r] = "stream" THEN "start" ELSE "run"]
+    /\ pc' = [pc EXCEPT ![r] = "check"]
     /\ UNCHANGED <<libVars, handleVars, permits, active, shape, cancelled, gone,
                    closed>>
+
+\* Receiving the index can win a select against an already done context.
+\* statePool.acquire hands it back on cancellation. Transcribe checks again
+\* before FullWithState; both checks have the same ownership and exit path.
+CheckState(r) ==
+    /\ pc[r] = "check"
+    /\ pc' = [pc EXCEPT ![r] = IF cancelled[r] THEN "relS"
+                               ELSE IF shape[r] = "stream" THEN "start" ELSE "run"]
+    /\ UNCHANGED <<libVars, handleVars, permits, active, avail, shape, st,
+                   cancelled, gone, closed>>
 
 \* statePool.acquire, the select: <-ctx.Done().  Model.Transcribe or
 \* Model.NewStream returns the error; the wrapper releases the permit.  An
@@ -415,13 +425,14 @@ WorkerDeliver(r) ==
 \* statePool.release: p.avail <- ps.idx.  The defer in Model.Transcribe, the
 \* error path of Model.NewStream, or the release closure that Stream.run
 \* defers.  TranscribeChannels goes on to its second channel, unless the
-\* first failed.
+\* first failed or the caller cancelled between channels.
 StateRelease(r) ==
     /\ pc[r] = "relS"
     /\ avail' = avail \cup {st[r]}
     /\ st' = [st EXCEPT ![r] = NoState]
     /\ \/ pc' = [pc EXCEPT ![r] = "rel"] /\ UNCHANGED shape
        \/ /\ shape[r] = "multi"
+          /\ ~cancelled[r]
           /\ pc' = [pc EXCEPT ![r] = "state"]
           /\ shape' = [shape EXCEPT ![r] = "sync"]
     /\ UNCHANGED <<libVars, handleVars, permits, active, cancelled, gone,
@@ -445,10 +456,11 @@ CountDown(r) ==
 
 -----------------------------------------------------------------------------
 \* The environment: the request's context is cancelled or passes its deadline.
-\* Only the two waits look at it: whisper.FullWithState is not interrupted,
-\* and an open stream has no context.
+\* Cancellation can prevent the next channel from starting but cannot
+\* interrupt FullWithState. An open stream has no context.
 Cancel(r) ==
-    /\ pc[r] \in {"enter", "wait", "state"}
+    /\ pc[r] \in {"enter", "wait", "state", "check", "run"}
+       \/ (pc[r] = "relS" /\ shape[r] = "multi")
     /\ ~cancelled[r]
     /\ cancelled' = [cancelled EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<libVars, handleVars, permits, active, avail, pc, shape, st,
@@ -530,7 +542,7 @@ InitStep(i) == InitLoad(i) \/ InitFinish(i)
 \* Steps of a request that are certain to be taken once they can be.
 RequestStep(r) ==
     \/ Enter(r) \/ Admit(r) \/ WaitCancel(r) \/ WaitTimeout(r)
-    \/ StateAcquire(r) \/ StateCancel(r)
+    \/ StateAcquire(r) \/ StateCancel(r) \/ CheckState(r)
     \/ SyncReturn(r) \/ StreamStart(r)
     \/ WorkerClose(r) \/ WorkerDeliver(r)
     \/ StateRelease(r) \/ Release(r) \/ CountDown(r)
@@ -623,7 +635,13 @@ StatesIsolated ==
 \* is taken to the moment it is returned.
 StateUnderPermit ==
     \A r \in Requests :
-        (st[r] # NoState) = (pc[r] \in {"run", "start", "open", "stuck", "relS"})
+        (st[r] # NoState) = (pc[r] \in {"check", "run", "start", "open", "stuck", "relS"})
+
+\* Check the handoff, not a running decode: cancellation can arrive later.
+CancelledHandoff ==
+    \A r \in Requests :
+        [][cancelled[r] /\ pc[r] \in {"state", "check", "relS"}
+           => pc'[r] \notin {"run", "start"}]_vars
 
 \* 20.8.2: "Release admission and state on success, error and
 \* cancellation ... A terminal worker error also releases resources."  When

@@ -29,7 +29,7 @@ LoopState ==
     /\ epc = "exited" => submitters = 0
 
 UnloadState ==
-    /\ unloaded = (upc \notin {"idle", "failed"})
+    /\ unloaded = (upc # "idle")
     /\ freed = (upc = "done")
     /\ upc = "free" => \A c \in Callers : pc[c] \notin InRun
 
@@ -39,6 +39,6 @@ IndInv ==
     /\ StateTypes
     /\ NoWorkAfterReturn /\ ClaimedNeverStarted /\ NoLostJob /\ LostClaimIsOwned
     /\ ExitAnswersAll /\ OneResultPerJob /\ SubmittersMatch /\ StreamsMatch
-    /\ OutcomeJustified /\ StopMeansExited /\ NoUseAfterFree
+    /\ OutcomeJustified /\ StopMeansExited /\ NoUseAfterFree /\ LoadedMeansRunning
     /\ Ownership /\ LoopState /\ UnloadState
 =============================================================================

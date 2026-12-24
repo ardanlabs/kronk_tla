@@ -41,6 +41,7 @@ safety_config() {
     { sub(/\\\*.*/, "") }
     !NF || $1 == "SYMMETRY" || $1 == "CHECK_DEADLOCK" { next }
     $1 == "SPECIFICATION" && $2 == "Spec" { print "INIT Init\nNEXT Next"; next }
+    $1 == "SPECIFICATION" && $2 == "Run" { print "INIT Begin\nNEXT Transition"; next }
     $1 == "PROPERTY" || $1 == "PROPERTIES" { temporal = 1; next }
     $1 ~ /^INVARIANTS?$/ { temporal = 0; rules = 1; count += NF - 1; print; next }
     !temporal { print; if (rules) count += NF }
@@ -108,19 +109,20 @@ run() {
 
 # Directory, module, config, proof mode or number of transitions.
 # induction proves IndInv. Add +rules to check the config's full list too.
-run pool APoolEngine APoolEngine induction
+run pool APoolEngine APoolEngine induction IndInv AcquireReadyStep
 # Count slot reservation before loading and allow the shared flight to retry.
 run pool APoolEngine ColdLoadCap 16 --next=ColdLoadStep
 run pool LateJoin LateJoin 33
-run pool ExpiryRace ExpiryRace 18
-run admission AAdmission Admission induction+rules
-run admission AAdmission AAdmission induction+rules
+run pool ExpiryRace ExpiryRace 24
+run admission AAdmission Admission induction+rules IndInv NoNewEntryStep,CancellationWinsStep
+run admission AAdmission AAdmission induction+rules IndInv NoNewEntryStep,CancellationWinsStep
 run lifecycle ALifecycle Lifecycle induction+rules
 run imc AIMCPublication AIMCPublication induction IndInit
 run imc RenderIdentity RenderIdentity 9
 run imc DraftSave DraftSave 26
 run imcsystem AIMCSystemPool IMCSystemPool induction+rules IndInit ImmutableStep,PinnedUnchangedStep
 run batch ABatchEngine ABatchEngine induction
+run batch ABatchEngine BatchEngineEmpty induction
 run batchseq ABatchSeq ABatchSeq induction
 run media AMediaPrepare MediaPrepare induction
 run speech ASpeech Speech induction
@@ -131,6 +133,7 @@ run bucky ABuckyStream BuckyStream induction+rules
 run bucky ResetPCM ResetPCM 8
 run malina AMalina Malina induction+rules
 run malina CachedMalina CachedMalina 16
+run malina CallbackGate CallbackGate 12
 
 if [[ $ran == 0 ]]; then
   echo "apalache: no run matches '$filter'" >&2
