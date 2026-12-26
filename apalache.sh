@@ -122,11 +122,17 @@ run imc AIMCPublication AIMCPublication induction IndInit
 run imc RenderIdentity RenderIdentity 9
 run imc DraftSave DraftSave 26
 run imcsystem AIMCSystemPool IMCSystemPool induction+rules IndInit ImmutableStep,PinnedUnchangedStep
+run imcsystem ASystemSeed SystemSeed induction+rules IndInit
 run batch ABatchEngine ABatchEngine induction
 run batch ABatchEngine BatchEngineEmpty induction
 run batch ToolBatch ToolBatch 8
 run batchseq ABatchSeq ABatchSeq induction
+# TLC explores both completely. The engine failure takes 16 steps, where
+# NoDeadHit fails; ten steps of the rules that hold take under a minute.
+run batchseq DeadEngine DeadEngineBase 10
+run batchseq DeadEngine DeadEngine 17
 run media AMediaPrepare MediaPrepare induction
+run media MediaTransfer AMediaTransfer 13
 run speech ASpeech Speech induction
 run speech ASpeechOutput SpeechOutput 21 --next=ReadRace --inv=Safety
 # InitRetryable uses ENABLED; only TLC checks that clause.

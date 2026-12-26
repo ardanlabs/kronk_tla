@@ -4,7 +4,7 @@ TLA+ models of the concurrent parts of [Kronk](https://github.com/ardanlabs/kron
 including its audio (Bucky) and image (Malina) SDKs. New TLA+ work for any of
 the three belongs here, not in the Kronk repository.
 
-The 11 subsystem directories contain 22 behavioral models written in
+The 11 subsystem directories contain 25 behavioral models written in
 [TLA+](https://lamport.azurewebsites.net/tla/tla.html). A model lists the
 steps each goroutine can take and the rules that must always hold. The TLC
 checker then tries every order in which those steps can interleave and prints
@@ -120,7 +120,7 @@ which states the rules the models check.
 | `batch`     | `sdk/kronk/model/batchgen_*.go`: queue, slots, prefill, generation, delivery, stop | 20.5.3, 20.5.4 |
 | `batchseq`  | `sdk/kronk/model`: embedding, rerank and Decision scheduling                  | 20.5.5         |
 | `speech`    | `sdk/kronk/model/speech_engine.go`: submit, claim, stop                       | 20.5.3         |
-| `media`     | `sdk/kronk/model/batchgen_media_prepare.go`: the worker and who frees what    | 20.5.4         |
+| `media`     | `sdk/kronk/model/batchgen_media_prepare.go`: the worker and who frees what; `batchgen_media_transfer.go`: what a tray decodes | 20.5.3, 20.5.4 |
 | `imc`       | `sdk/kronk/model/caching_imc*.go`: session reservation, publication, rollback | 20.6.1         |
 | `imcsystem` | `sdk/kronk/model`: the IMC System prefix pool                                 | 20.6.1         |
 | `bucky`     | `sdk/bucky`: handle lifecycle (`Bucky`) and one stream (`BuckyStream`)        | 20.8.2         |
@@ -261,7 +261,9 @@ deadlocks, historical traces and rules using `ENABLED`, such as
   schedule. `ColdLoadCap` pauses one load before publication while another
   tries to load. `SpeechOutput` cancels a caller after a fatal output read
   and queues a second job before the loop handles the error. TLC checks both
-  scenarios without those scheduling restrictions.
+  scenarios without those scheduling restrictions. `AMediaTransfer` has one
+  media request and no cancellation. TLC adds a second request, IMC
+  preparation and a cancelling client.
 
 ## Reading a failure
 
@@ -311,6 +313,7 @@ Reproduced against Kronk and filed:
 | An empty rendered prompt made no progress before the deadline       | `batch`: `JobTerminates`        | Fixed [#1318](https://github.com/ardanlabs/kronk/issues/1318) |
 | A callback unloading another handle waited past the request deadline | `malina`: `RequestEnds`        | Fixed [#1319](https://github.com/ardanlabs/kronk/issues/1319) |
 | Retrying a cancelled append saved the previous DFlash2 draft with a longer target | `imc`: `SavedPair` | Fixed [#1320](https://github.com/ardanlabs/kronk/issues/1320) |
+| Cancelling a System cache replacement paired the new target with the previous prompt's DFlash2 draft | `imcsystem`: `DraftPaired` | Fixed [#1341](https://github.com/ardanlabs/kronk/issues/1341) |
 
 `Unload` closes admission before waiting for callers it has already counted.
 Those callers can finish while the handle drains. A timeout during this wait
@@ -339,18 +342,38 @@ run in ordinary CI alongside the reproduced cases.
 | `CallbackGate` | `RequestEnds` | A synchronous progress handler unloading a separate idle upscaler cannot block generation forever. |
 | `RenderIdentity` | `PublishedConsistent` | The media worker uses the validated prompt and media even when the clock advances. |
 | `DraftSave` | `SavedPair` | After cancellation and retry, a saved draft, if present, matches the target prefix. |
+| `IMCSystemPool` | `DraftPaired`, `EmptyEntryClean` | Once a System target commits, its build replaces or clears the previous prompt's draft, and an aborted build empties both stores, even after cancellation. |
+| `SystemSeed` | `PinsCounted`, `SystemPure`, `WorkingConsistent`, `DeferredHasFallback` | A request restarted from a System prefix releases its pin once, leaves the prefix unchanged and publishes or clears its own session. |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
+| `DeadEngine` | `NoDeadHit` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation. Fails: `Kronk.Ready` reads only the unload state. Reported in [#1346](https://github.com/ardanlabs/kronk/issues/1346). |
+| `MediaTransfer` | `DecodedIsStaged`, `NoOrderFailure`, `ProjectionReleased` | A tray decodes exactly the rows staged for it, direct media is its last contribution, and each projection is freed while its chunks are alive. |
+
+`DeadEngine` adds the pool and Kronk admission to `BatchSeq` and fails in
+the ordinary suite. On Kronk `b18818d2f`, an injected evaluation error ended
+the embedding engine. The pool then returned the same handle to 20 requests
+sent 100 ms apart with a 500 ms idle timeout, and each got the first
+request's error. The handle was replaced after `InvalidateSync` or after
+an idle timeout with no requests. No native failure was observed on a real
+model.
+
+`MediaTransfer` has no counterexample on Kronk `b18818d2`. It assumes that
+`mtmd_batch_transfer_output` copies rows into the destination batch
+(`TransferCopies`). The shared tray frees the projection before it decodes,
+so with a library that borrowed instead, `NoDanglingRows` fails. Check the
+assumption again when the llama.cpp build in `sdk/tools/libs` changes.
 
 `DraftSave` covers a working session. Its draft snapshot completes independently
 of request cancellation once the target commits. The System pool keeps separate
-RAM snapshots of the system prompt, independent of conversation rollback.
+RAM snapshots of the system prompt, independent of conversation rollback, and
+since [#1343](https://github.com/ardanlabs/kronk/pull/1343) its draft snapshot
+and its abort ignore request cancellation in the same way.
 
-`DraftPaired` in `IMCSystemPoolKnown.cfg` reproduced on Kronk `c8252b093` with
-Inkling-2-Mini and DFlash2. Fill one System entry with prompt A, replace it
-with an equal-length prompt B, and cancel after the target commits but before
-the draft write. The next System hit for B restored B's target and A's draft.
-A clean rebuild of B matched the target bytes but produced different draft
-bytes. Both requests answered correctly in this test.
+`DraftPaired` was a historical trace until then. It reproduced on Kronk
+`c8252b093` with Inkling-2-Mini and DFlash2: fill one System entry with prompt
+A, replace it with an equal-length prompt B, and cancel after the target
+commits but before the draft write. The next System hit for B restored B's
+target and A's draft. The rule now runs in `IMCSystemPool.cfg` and the
+Apalache proof.
 
 Additional historical findings:
 
