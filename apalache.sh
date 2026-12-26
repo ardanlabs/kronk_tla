@@ -124,6 +124,7 @@ run imc DraftSave DraftSave 26
 run imcsystem AIMCSystemPool IMCSystemPool induction+rules IndInit ImmutableStep,PinnedUnchangedStep
 run batch ABatchEngine ABatchEngine induction
 run batch ABatchEngine BatchEngineEmpty induction
+run batch ToolBatch ToolBatch 8
 run batchseq ABatchSeq ABatchSeq induction
 run media AMediaPrepare MediaPrepare induction
 run speech ASpeech Speech induction

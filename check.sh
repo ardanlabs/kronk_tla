@@ -44,6 +44,7 @@ RUNS=(
   "batch MCBatchEngine BatchEngineLive.cfg"
   "batch MCBatchEngine BatchEngineLiveQueue.cfg"
   "batch MCBatchEngine BatchEngineEmpty.cfg"
+  "batch MCToolBatch ToolBatch.cfg"
   "batchseq MCBatchSeq BatchSeq.cfg"
   "batchseq MCBatchSeq BatchSeqLive.cfg"
   "bucky MCBucky Bucky.cfg"
