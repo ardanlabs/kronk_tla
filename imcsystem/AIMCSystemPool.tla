@@ -24,9 +24,27 @@ PublicationReady ==
     /\ \A j \in Jobs :
            job[j].pc \in {"bdraft", "bpub"} => ent[job[j].ent].bytes = job[j].pre
 
+\* The draft bytes a build is about to publish are absent or its own.
+\* Without an independent draft KV no build writes draft bytes at all.
+DraftReady ==
+    /\ \A j \in Jobs :
+           job[j].pc = "bpub"
+           => ent[job[j].ent].draft \in {NoPrefix, job[j].pre}
+    /\ ~DraftKV => /\ \A j \in Jobs : job[j].pc # "bdraft"
+                   /\ \A e \in Entries : ent[e].draft = NoPrefix
+
+\* An abort has emptied both stores before it clears the marker.
+AbortClean ==
+    \A j \in Jobs :
+        job[j].pc = "abort2"
+        => /\ ent[job[j].ent].bytes = NoPrefix
+           /\ ent[job[j].ent].draft = NoPrefix
+
 Safety ==
     /\ JobOwnership
     /\ PublicationReady
+    /\ DraftReady
+    /\ AbortClean
     /\ VisibleComplete
     /\ PinnedProtected
     /\ PinnedStable
@@ -38,6 +56,8 @@ Safety ==
     /\ OneBuilderPerPrefix
     /\ NoDuplicatePrefix
     /\ IdleEntryWhole
+    /\ EmptyEntryClean
+    /\ DraftPaired
 
 \* Check Init => IndInv, then IndInit /\ Next => IndInv' together with
 \* the two action invariants ImmutableStep and PinnedUnchangedStep.

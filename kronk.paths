@@ -47,6 +47,10 @@ batch sdk/kronk/model/batchgen_tokens.go
 batch sdk/kronk/model/batchgen_slot.go
 batch sdk/kronk/model/batchgen_slot_start.go
 batch sdk/kronk/model/batchgen_prefill_text.go
+batch sdk/kronk/model/batchgen_prefill_media.go
+batch sdk/kronk/model/batchgen_media_transfer.go
+batch sdk/kronk/model/batchgen_decode.go
+batch sdk/kronk/model/batch_ext.go
 
 batchseq sdk/kronk/model/batchseq_engine.go
 batchseq sdk/kronk/model/batchseq_plan.go
@@ -78,6 +82,9 @@ media sdk/kronk/model/batchgen_imc_prepare.go
 media sdk/kronk/model/batchgen_schedule.go
 media sdk/kronk/model/batchgen_finish.go
 media sdk/kronk/model/batchgen_shutdown.go
+media sdk/kronk/model/batchgen_media_transfer.go
+media sdk/kronk/model/batchgen_prefill_media.go
+media sdk/kronk/model/batchgen_decode.go
 
 imc go.mod
 imc sdk/kronk/imc
@@ -108,6 +115,9 @@ imc sdk/kronk/model/dflash2.go
 imc sdk/kronk/model/dflash2_runtime_hooks.go
 imc sdk/kronk/model/internal/speculation/dflash2
 imc sdk/kronk/model/batchgen_slot_start.go
+imc sdk/kronk/model/batchgen_decode.go
+imc sdk/kronk/model/imc_defer.go
+imc sdk/kronk/model/imc_eager.go
 
 imcsystem go.mod
 imcsystem sdk/kronk/internal/drain

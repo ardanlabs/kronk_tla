@@ -120,7 +120,7 @@ which states the rules the models check.
 | `batch`     | `sdk/kronk/model/batchgen_*.go`: queue, slots, delivery, stop                 | 20.5.3, 20.5.4 |
 | `batchseq`  | `sdk/kronk/model`: embedding, rerank and Decision scheduling                  | 20.5.5         |
 | `speech`    | `sdk/kronk/model/speech_engine.go`: submit, claim, stop                       | 20.5.3         |
-| `media`     | `sdk/kronk/model/batchgen_media_prepare.go`: the worker and who frees what    | 20.5.4         |
+| `media`     | `sdk/kronk/model/batchgen_media_prepare.go`: the worker and who frees what    | 20.5.3, 20.5.4 |
 | `imc`       | `sdk/kronk/model/caching_imc*.go`: session reservation, publication, rollback | 20.6.1         |
 | `imcsystem` | `sdk/kronk/model`: the IMC System prefix pool                                 | 20.6.1         |
 | `bucky`     | `sdk/bucky`: handle lifecycle (`Bucky`) and one stream (`BuckyStream`)        | 20.8.2         |
@@ -283,6 +283,7 @@ Reproduced against Kronk and filed:
 | An empty rendered prompt made no progress before the deadline       | `batch`: `JobTerminates`        | Fixed [#1318](https://github.com/ardanlabs/kronk/issues/1318) |
 | A callback unloading another handle waited past the request deadline | `malina`: `RequestEnds`        | Fixed [#1319](https://github.com/ardanlabs/kronk/issues/1319) |
 | Retrying a cancelled append saved the previous DFlash2 draft with a longer target | `imc`: `SavedPair` | Fixed [#1320](https://github.com/ardanlabs/kronk/issues/1320) |
+| Cancelling a System cache replacement paired the new target with the previous prompt's DFlash2 draft | `imcsystem`: `DraftPaired` | Fixed [#1341](https://github.com/ardanlabs/kronk/issues/1341) |
 
 `Unload` closes admission before waiting for callers it has already counted.
 Those callers can finish while the handle drains. A timeout during this wait
@@ -311,18 +312,21 @@ run in ordinary CI alongside the reproduced cases.
 | `CallbackGate` | `RequestEnds` | A synchronous progress handler unloading a separate idle upscaler cannot block generation forever. |
 | `RenderIdentity` | `PublishedConsistent` | The media worker uses the validated prompt and media even when the clock advances. |
 | `DraftSave` | `SavedPair` | After cancellation and retry, a saved draft, if present, matches the target prefix. |
+| `IMCSystemPool` | `DraftPaired`, `EmptyEntryClean` | Once a System target commits, its build replaces or clears the previous prompt's draft, and an aborted build empties both stores, even after cancellation. |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
 
 `DraftSave` covers a working session. Its draft snapshot completes independently
 of request cancellation once the target commits. The System pool keeps separate
-RAM snapshots of the system prompt, independent of conversation rollback.
+RAM snapshots of the system prompt, independent of conversation rollback, and
+since [#1343](https://github.com/ardanlabs/kronk/pull/1343) its draft snapshot
+and its abort ignore request cancellation in the same way.
 
-`DraftPaired` in `IMCSystemPoolKnown.cfg` reproduced on Kronk `c8252b093` with
-Inkling-2-Mini and DFlash2. Fill one System entry with prompt A, replace it
-with an equal-length prompt B, and cancel after the target commits but before
-the draft write. The next System hit for B restored B's target and A's draft.
-A clean rebuild of B matched the target bytes but produced different draft
-bytes. Both requests answered correctly in this test.
+`DraftPaired` was a historical trace until then. It reproduced on Kronk
+`c8252b093` with Inkling-2-Mini and DFlash2: fill one System entry with prompt
+A, replace it with an equal-length prompt B, and cancel after the target
+commits but before the draft write. The next System hit for B restored B's
+target and A's draft. The rule now runs in `IMCSystemPool.cfg` and the
+Apalache proof.
 
 Additional historical findings:
 

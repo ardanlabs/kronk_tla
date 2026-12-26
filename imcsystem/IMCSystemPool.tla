@@ -40,8 +40,10 @@
 (* draft bytes; imcSystemCacheStore, which only allocates an empty store;  *)
 (* lastUsed (a build may replace any idle entry, not only the least        *)
 (* recently used); restoreCount, snapshotBytes and IMCSystemCaches, which  *)
-(* only report; memory accounting (System entries are excluded from        *)
-(* reclamation); slots and the queue bound.                                *)
+(* only report (continueStartSlot counts a restore and sets lastUsed in    *)
+(* one cacheMu section after the restore succeeded, not at the pin);       *)
+(* memory accounting (System entries are excluded from reclamation);       *)
+(* slots and the queue bound.                                              *)
 (*                                                                         *)
 (* Nobody waits in this protocol.  A planner that meets an entry under     *)
 (* construction treats the prefix as missing and plans a build of its own. *)
@@ -118,7 +120,8 @@ EmptyEntry ==
 (*   pre        the request's System prefix                                *)
 (*   ent        the entry it pinned, or the entry it is building           *)
 (*   pinned     it holds one count of that entry's activeRestores          *)
-(*   cancelled  the request context is done; only a build reads it         *)
+(*   cancelled  the request context is done; only a build reads it, and    *)
+(*              only until its target bytes are committed                  *)
 IdleJob ==
     [pc |-> "idle", kind |-> "none", pre |-> NoPrefix, ent |-> NoEntry,
      pinned |-> FALSE, cancelled |-> FALSE]
@@ -214,14 +217,17 @@ Plan(j, p) ==
 \* pipeline's native stream does not match the text prefix), is cancelled
 \* or fails before it gets there (advanceIMCPreparation), or whose
 \* snapshotSystemCache fails in waitForPendingDecode before reserving.
+\* A request already cancelled at the boundary ends in BuildReserve.
 Abandon(j) ==
     /\ job[j].pc = "queued"
     /\ Leave(j)
     /\ UNCHANGED <<loop, unloaded>>
 
 \* The client goes away or the deadline passes.  A build reads the request
-\* context in every store call.  For a restore the same event is one of the
-\* failures below, so the flag is kept for builds only.
+\* context before it reserves an entry and in every target store call.
+\* Its draft snapshot, the abort and the publication do not read it.  For
+\* a restore the same event is one of the failures below, so the flag is
+\* kept for builds only.
 Cancel(j) ==
     /\ job[j].kind = "build"
     /\ ~job[j].cancelled
@@ -269,7 +275,9 @@ RestoreTarget(j, outcome) ==
 \* continueStartSlot: read draftKVState and pendingH under cacheMu, then
 \* restoreDraftCheckpoint outside it.  A draft pair the drafter rejects is
 \* discarded and the request goes on with the target alone; a failed
-\* cleanup fails the request.  The entry is not touched either way.
+\* cleanup fails the request.  The entry's prefix and bytes are not
+\* touched either way.  After a restore that succeeded, one more cacheMu
+\* section counts it (restoreCount, lastUsed); the model leaves both out.
 RestoreDraft(j) ==
     /\ job[j].pc = "rdraft"
     /\ job' = [job EXCEPT ![j].pc = "rend"]
@@ -296,16 +304,19 @@ Victims ==
 
 \* snapshotSystemCache: prefill stopped exactly at the System boundary
 \* (capAtCheckpoints), then imcReserveSystemCache, one cacheMu section.
-\* Nothing is reserved when the prefix is under construction, when it is
-\* already published, or when every entry is being built or pinned.  (A
-\* failed waitForPendingDecode before it is Abandon.)  Otherwise the
-\* victim keeps its published metadata and gets the marker and the new
-\* identity.
+\* Nothing is reserved when the request context is already done (the
+\* ctx.Err check just before the reservation), when the prefix is under
+\* construction, when it is already published, or when every entry is
+\* being built or pinned.  (A failed waitForPendingDecode before it is
+\* Abandon.)  Otherwise the victim keeps its published metadata and gets
+\* the marker and the new identity.  A cancellation after the check is a
+\* Cancel while the build runs.
 BuildReserve(j) ==
     LET p == job[j].pre
     IN  /\ job[j].pc = "queued" /\ job[j].kind = "build"
         /\ LoopFree
-        /\ IF \/ \E e \in Entries : ent[e].building /\ ent[e].btok = p
+        /\ IF \/ job[j].cancelled
+              \/ \E e \in Entries : ent[e].building /\ ent[e].btok = p
               \/ \E e \in Entries : Visible(e) /\ ent[e].tok = p
               \/ Victims = {}
            THEN /\ job' = [job EXCEPT ![j] = IdleJob]
@@ -343,27 +354,26 @@ BuildFill(j, ok) ==
                 /\ UNCHANGED ent
         /\ UNCHANGED <<loop, unloaded>>
 
-\* snapshotSystemCache passes the request context to snapshotDraftCheckpoint,
-\* unlike finishStartSlot's context.WithoutCancel for working sessions.
-\* A draft failure is logged, but does not prevent target publication.
+\* snapshotSystemCache: snapshotDraftCheckpoint with
+\* context.WithoutCancel, as finishStartSlot does for working sessions.
+\* Once the target has committed, the previous prefix's draft bytes are
+\* replaced or cleared before publication, also when the request was
+\* cancelled.  A draft failure is logged, but does not prevent target
+\* publication.
 \*   "ok"    the drafter's bytes are committed
-\*   "none"  the snapshot failed (no draft state at the boundary, a short
-\*           extract, a refused Commit) and the store is empty: the
-\*           deferred Reset ran, or the failure came after Prepare dropped
-\*           the length
-\*   "kept"  the context was cancelled before Prepare: Prepare refuses, the
-\*           deferred Reset refuses, and the store keeps the bytes it had
-\*           when the entry was chosen
+\*   "none"  the snapshot failed (a failed synchronize, no draft state at
+\*           the boundary, a short extract) and the store is empty: the
+\*           deferred Reset ran, and it cannot refuse this context
+\* A store can no longer keep the bytes it had when the entry was chosen:
+\* Prepare, Commit and Reset refuse only a context that is done.  Without
+\* an independent draft KV (DraftKV = FALSE) the code resets a draft
+\* store if the entry has one; it never has, so the model has no step.
 BuildDraft(j, outcome) ==
     LET e == job[j].ent
     IN  /\ job[j].pc = "bdraft"
-        /\ outcome \in {"ok", "none", "kept"}
-        /\ outcome = "ok" => ~job[j].cancelled
-        /\ outcome = "kept" => job[j].cancelled
+        /\ outcome \in {"ok", "none"}
         /\ ent' = [ent EXCEPT ![e].draft =
-                     CASE outcome = "ok"   -> job[j].pre
-                       [] outcome = "none" -> NoPrefix
-                       [] outcome = "kept" -> @]
+                     IF outcome = "ok" THEN job[j].pre ELSE NoPrefix]
         /\ job' = [job EXCEPT ![j].pc = "bpub"]
         /\ UNCHANGED <<loop, unloaded>>
 
@@ -385,18 +395,15 @@ BuildPublish(j) ==
                 /\ loop' = NoJob
         /\ UNCHANGED unloaded
 
-\* imcAbortSystemCache: Reset both stores, outside cacheMu.  With a
-\* cancelled context they refuse and keep their bytes.  A cancellation
-\* between the two Resets clears the target and keeps the draft; the model
-\* does not take that path, but reaches the same entry (empty target and
-\* metadata, old draft bytes) by a failed fill followed by a cancelled
-\* abort.
+\* imcAbortSystemCache: Reset both stores, outside cacheMu, with
+\* context.WithoutCancel.  Cancellation can be what caused the abort, and
+\* neither Reset can refuse: both stores are empty before the entry
+\* becomes available for another build.  The two Resets are one step
+\* because the entry is hidden and its only writer is this build.
 BuildAbortStores(j) ==
     LET e == job[j].ent
     IN  /\ job[j].pc = "abort"
-        /\ ent' = IF job[j].cancelled THEN ent
-                  ELSE [ent EXCEPT ![e].bytes = NoPrefix,
-                                   ![e].draft = NoPrefix]
+        /\ ent' = [ent EXCEPT ![e].bytes = NoPrefix, ![e].draft = NoPrefix]
         /\ job' = [job EXCEPT ![j].pc = "abort2"]
         /\ UNCHANGED <<loop, unloaded>>
 
@@ -438,7 +445,7 @@ Step(j) ==
     \/ RestoreDraft(j) \/ RestoreEnd(j)
     \/ BuildReserve(j) \/ BuildReset(j)
     \/ BuildFill(j, TRUE) \/ BuildFill(j, FALSE)
-    \/ \E o \in {"ok", "none", "kept"} : BuildDraft(j, o)
+    \/ BuildDraft(j, "ok") \/ BuildDraft(j, "none")
     \/ BuildPublish(j) \/ BuildAbortStores(j) \/ BuildAbortMeta(j)
 
 Next ==
@@ -558,6 +565,14 @@ IdleEntryWhole ==
             ~ent[e].building /\ ent[e].tok # NoPrefix
             => ent[e].bytes = ent[e].tok
 
+\* The same for the stores: an entry without a published prefix and
+\* without a build holds no bytes, target or draft.  A cancelled build
+\* used to leave both behind (the Resets refused the cancelled context).
+EmptyEntryClean ==
+    \A e \in Entries :
+        ~ent[e].building /\ ent[e].tok = NoPrefix
+        => ent[e].bytes = NoPrefix /\ ent[e].draft = NoPrefix
+
 \* 20.6.1: "Missing optional System retention or external save: Preserve
 \* valid working state and inference."  This one is not a checked rule.  It
 \* holds by construction: snapshotSystemCache only reads the slot's
@@ -567,7 +582,8 @@ IdleEntryWhole ==
 \* 20.6.1: "pair the earlier hidden state with the correct target and any
 \* independent draft state. Reject incomplete pairs before reuse."  The
 \* draft bytes of a visible entry are absent or belong to its prefix.
-\* The code breaks this; see IMCSystemPoolKnown.cfg.
+\* Kronk c8252b09 broke this when a build was cancelled between the
+\* target Commit and the draft Prepare; #1343 fixed it.
 DraftPaired ==
     \A e \in Entries :
         Visible(e) => ent[e].draft \in {NoPrefix, ent[e].tok}
