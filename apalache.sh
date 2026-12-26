@@ -114,6 +114,7 @@ run pool APoolEngine APoolEngine induction IndInv AcquireReadyStep
 run pool APoolEngine ColdLoadCap 16 --next=ColdLoadStep
 run pool LateJoin LateJoin 33
 run pool ExpiryRace ExpiryRace 24
+run pool SharedBudget SharedBudget 6
 run admission AAdmission Admission induction+rules IndInv NoNewEntryStep,CancellationWinsStep
 run admission AAdmission AAdmission induction+rules IndInv NoNewEntryStep,CancellationWinsStep
 run lifecycle ALifecycle Lifecycle induction+rules
@@ -124,6 +125,7 @@ run imcsystem AIMCSystemPool IMCSystemPool induction+rules IndInit ImmutableStep
 run imcsystem ASystemSeed SystemSeed induction+rules IndInit
 run batch ABatchEngine ABatchEngine induction
 run batch ABatchEngine BatchEngineEmpty induction
+run batch ToolBatch ToolBatch 8
 run batchseq ABatchSeq ABatchSeq induction
 # TLC explores both completely. The engine failure takes 16 steps, where
 # NoDeadHit fails; ten steps of the rules that hold take under a minute.

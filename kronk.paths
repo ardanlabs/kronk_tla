@@ -2,6 +2,7 @@
 # a file or a directory, relative to the Kronk repository. Test files are
 # ignored. drift.sh reports a spec when one of its paths changed in Kronk
 # since the commit in kronk.reviewed.
+pool sdk/pool/pool.go
 pool sdk/pool/engine
 pool sdk/kronk/kronk.go
 pool sdk/kronk/admission.go
@@ -37,7 +38,11 @@ batch sdk/kronk/model/model.go
 batch sdk/kronk/model/prompts.go
 batch sdk/kronk/model/caching_imc_tokens.go
 batch go.mod
+batch sdk/kronk/model/config.go
+batch sdk/kronk/model/config_setup.go
+batch sdk/kronk/vram/vram.go
 batch sdk/kronk/model/batchgen_engine.go
+batch sdk/kronk/model/batchgen_imc_prepare.go
 batch sdk/kronk/model/batchgen_resident.go
 batch sdk/kronk/model/batchgen_schedule.go
 batch sdk/kronk/model/batchgen_finish.go

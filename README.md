@@ -4,7 +4,7 @@ TLA+ models of the concurrent parts of [Kronk](https://github.com/ardanlabs/kron
 including its audio (Bucky) and image (Malina) SDKs. New TLA+ work for any of
 the three belongs here, not in the Kronk repository.
 
-The 11 subsystem directories contain 23 behavioral models written in
+The 11 subsystem directories contain 25 behavioral models written in
 [TLA+](https://lamport.azurewebsites.net/tla/tla.html). A model lists the
 steps each goroutine can take and the rules that must always hold. The TLC
 checker then tries every order in which those steps can interleave and prints
@@ -12,7 +12,7 @@ the exact sequence of steps that breaks a rule, if one exists.
 
 A race test finds an interleaving only when the scheduler happens to produce
 it. TLC finds it whenever it exists within the bounds of the model, which are
-small on purpose: two or three clients, keys or slots.
+small on purpose: usually two or three clients, keys or slots.
 
 [Apalache](https://apalache-mc.org/) checks the same models symbolically.
 It can prove safety rules by induction without visiting every reachable
@@ -117,7 +117,7 @@ which states the rules the models check.
 | `pool`      | `sdk/pool/engine`: acquire, reserve, load, evict, shutdown                    | 20.5.2, 20.5.3 |
 | `admission` | `sdk/kronk`: permit handoff, stream draining, cancellation and `Unload`        | 20.5.3         |
 | `lifecycle` | Pool eviction, `Kronk.Unload`, `Model.Unload` and engine stop, end to end     | 20.5.2–20.5.4  |
-| `batch`     | `sdk/kronk/model/batchgen_*.go`: queue, slots, delivery, stop                 | 20.5.3, 20.5.4 |
+| `batch`     | `sdk/kronk/model/batchgen_*.go`: queue, slots, prefill, generation, delivery, stop | 20.5.3, 20.5.4 |
 | `batchseq`  | `sdk/kronk/model`: embedding, rerank and Decision scheduling                  | 20.5.5         |
 | `speech`    | `sdk/kronk/model/speech_engine.go`: submit, claim, stop                       | 20.5.3         |
 | `media`     | `sdk/kronk/model/batchgen_media_prepare.go`: the worker and who frees what; `batchgen_media_transfer.go`: what a tray decodes | 20.5.3, 20.5.4 |
@@ -135,6 +135,25 @@ The IMC models track snapshot identity across cancellation and storage.
 They do not simulate token generation, speculative decoding, native KV
 contents or disk I/O. Library initialization and server caches are outside
 these models.
+
+### Long prompts and tool calls
+
+`BatchEngine` treats prefill as one decode. [ToolBatch](batch/ToolBatch.tla)
+tracks it across `processBatch` iterations. One slot keeps preparing its IMC
+prefix until it finishes. Meanwhile, each ready generator produces one token
+per successful iteration.
+
+`./check.sh ToolBatch` runs 12 workloads with one, two or four slots, a
+512- or 2,048-token prefill limit while generating, and either exact prefix
+reuse or a full IMC rebuild. Each session starts with 10,240 to 13,312 prompt
+tokens and makes two tool calls. Results return immediately to the same slot.
+Both reuse and rebuild use IMC. The model counts rows and iterations, not
+elapsed time.
+
+TLC checks that batches fit, token counts balance, ready generators never
+skip a turn and every session finishes. `./apalache.sh ToolBatch` checks
+safety for eight iterations, including the first transition from prefill
+alone to prefill alongside generation.
 
 ## Files in a directory
 
@@ -269,6 +288,15 @@ Then decide which side is wrong:
   model still explores the case the rule is meant to cover.
 
 ## Findings so far
+
+`pool/SharedBudget.cfg` fails `UsefulEviction` on Kronk
+[`c8252b093`](https://github.com/ardanlabs/kronk/commit/c8252b093e29e5d3952af1644f4adb42fa5bc857).
+Two pools share 19 GiB. The first pool hits its one-item cap and checks that
+a 14 GiB load fits alongside its active 4 GiB model. The second pool reserves
+6 GiB before the model goes idle. The first pool unloads it anyway, then
+returns `ErrServerBusy`: even an empty local pool has only 13 GiB available.
+In a controlled Go test, moving the second reservation before the budget
+check kept the resident cached. Both orders returned the same error.
 
 Reproduced against Kronk and filed:
 
