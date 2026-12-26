@@ -29,6 +29,7 @@ RUNS=(
   "pool MCPoolEngine ColdLoadCap.cfg"
   "pool LateJoin LateJoin.cfg"
   "pool ExpiryRace ExpiryRace.cfg"
+  "pool SharedBudget SharedBudget.cfg"
   "admission MCAdmission Admission.cfg"
   "admission MCAdmission AdmissionLive.cfg"
   "admission MCAdmission AdmissionLiveDrain.cfg"

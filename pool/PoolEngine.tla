@@ -19,6 +19,8 @@
 (* errors, the 64-attempt bound, GPU placement and LRU order. Use one RAM  *)
 (* budget, no foreign reservations and a snapshot of idle candidates.      *)
 (* ExpiryRace separates the TTL miss from physical removal.                *)
+(* SharedBudget splits the cap check from the idle scan so another pool   *)
+(* can reserve memory in between.                                         *)
 (*                                                                         *)
 (* Run:  the command is at the top of PoolEngine.cfg and PoolEngineLive.cfg *)
 (***************************************************************************)

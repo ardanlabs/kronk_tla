@@ -2,6 +2,7 @@
 # a file or a directory, relative to the Kronk repository. Test files are
 # ignored. drift.sh reports a spec when one of its paths changed in Kronk
 # since the commit in kronk.reviewed.
+pool sdk/pool/pool.go
 pool sdk/pool/engine
 pool sdk/kronk/kronk.go
 pool sdk/kronk/admission.go

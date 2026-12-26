@@ -4,7 +4,7 @@ TLA+ models of the concurrent parts of [Kronk](https://github.com/ardanlabs/kron
 including its audio (Bucky) and image (Malina) SDKs. New TLA+ work for any of
 the three belongs here, not in the Kronk repository.
 
-The 11 subsystem directories contain 20 behavioral models written in
+The 11 subsystem directories contain 21 behavioral models written in
 [TLA+](https://lamport.azurewebsites.net/tla/tla.html). A model lists the
 steps each goroutine can take and the rules that must always hold. The TLC
 checker then tries every order in which those steps can interleave and prints
@@ -267,6 +267,15 @@ Then decide which side is wrong:
   model still explores the case the rule is meant to cover.
 
 ## Findings so far
+
+`pool/SharedBudget.cfg` fails `UsefulEviction` on Kronk
+[`c8252b093`](https://github.com/ardanlabs/kronk/commit/c8252b093e29e5d3952af1644f4adb42fa5bc857).
+Two pools share 19 GiB. The first pool hits its one-item cap and checks that
+a 14 GiB load fits alongside its active 4 GiB model. The second pool reserves
+6 GiB before the model goes idle. The first pool unloads it anyway, then
+returns `ErrServerBusy`: even an empty local pool has only 13 GiB available.
+In a controlled Go test, moving the second reservation before the budget
+check kept the resident cached. Both orders returned the same error.
 
 Reproduced against Kronk and filed:
 
