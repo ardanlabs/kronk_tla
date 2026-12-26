@@ -62,6 +62,12 @@ batchseq sdk/kronk/internal/drain
 batchseq sdk/kronk/model/embed.go
 batchseq sdk/kronk/model/rerank.go
 batchseq sdk/kronk/model/model.go
+batchseq sdk/pool/engine/acquire.go
+batchseq sdk/pool/engine/eviction.go
+batchseq sdk/pool/engine/pool.go
+batchseq sdk/kronk/kronk.go
+batchseq sdk/kronk/admission.go
+batchseq sdk/kronk/concurrency.go
 
 speech sdk/kronk/speech.go
 speech sdk/kronk/internal/drain

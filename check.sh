@@ -46,6 +46,8 @@ RUNS=(
   "batch MCBatchEngine BatchEngineEmpty.cfg"
   "batchseq MCBatchSeq BatchSeq.cfg"
   "batchseq MCBatchSeq BatchSeqLive.cfg"
+  "batchseq DeadEngine DeadEngineBase.cfg"
+  "batchseq DeadEngine DeadEngine.cfg"
   "bucky MCBucky Bucky.cfg"
   "bucky MCBucky BuckyLive.cfg"
   "bucky MCBuckyStream BuckyStream.cfg"

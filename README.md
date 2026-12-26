@@ -4,7 +4,7 @@ TLA+ models of the concurrent parts of [Kronk](https://github.com/ardanlabs/kron
 including its audio (Bucky) and image (Malina) SDKs. New TLA+ work for any of
 the three belongs here, not in the Kronk repository.
 
-The 11 subsystem directories contain 21 behavioral models written in
+The 11 subsystem directories contain 22 behavioral models written in
 [TLA+](https://lamport.azurewebsites.net/tla/tla.html). A model lists the
 steps each goroutine can take and the rules that must always hold. The TLC
 checker then tries every order in which those steps can interleave and prints
@@ -315,6 +315,15 @@ run in ordinary CI alongside the reproduced cases.
 | `IMCSystemPool` | `DraftPaired`, `EmptyEntryClean` | Once a System target commits, its build replaces or clears the previous prompt's draft, and an aborted build empties both stores, even after cancellation. |
 | `SystemSeed` | `PinsCounted`, `SystemPure`, `WorkingConsistent`, `DeferredHasFallback` | A request restarted from a System prefix releases its pin once, leaves the prefix unchanged and publishes or clears its own session. |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
+| `DeadEngine` | `NoDeadHit` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation. Fails: `Kronk.Ready` reads only the unload state. |
+
+`DeadEngine` adds the pool and Kronk admission to `BatchSeq` and fails in
+the ordinary suite. On Kronk `b18818d2f`, an injected evaluation error ended
+the embedding engine. The pool then returned the same handle to 20 requests
+sent 100 ms apart with a 500 ms idle timeout, and each got the first
+request's error. The handle was replaced after `InvalidateSync` or after
+an idle timeout with no requests. No native failure was observed on a real
+model.
 
 `DraftSave` covers a working session. Its draft snapshot completes independently
 of request cancellation once the target commits. The System pool keeps separate

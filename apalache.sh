@@ -125,6 +125,10 @@ run imcsystem ASystemSeed SystemSeed induction+rules IndInit
 run batch ABatchEngine ABatchEngine induction
 run batch ABatchEngine BatchEngineEmpty induction
 run batchseq ABatchSeq ABatchSeq induction
+# TLC explores both completely. The engine failure takes 16 steps, where
+# NoDeadHit fails; ten steps of the rules that hold take under a minute.
+run batchseq DeadEngine DeadEngineBase 10
+run batchseq DeadEngine DeadEngine 17
 run media AMediaPrepare MediaPrepare induction
 run speech ASpeech Speech induction
 run speech ASpeechOutput SpeechOutput 21 --next=ReadRace --inv=Safety
