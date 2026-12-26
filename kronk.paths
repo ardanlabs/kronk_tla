@@ -134,6 +134,14 @@ imcsystem sdk/kronk/model/imc_checkpoint.go
 imcsystem sdk/kronk/model/internal/speculation/dflash2/resources.go
 imcsystem sdk/kronk/model/speculation_checkpoint.go
 imcsystem sdk/kronk/model/batchgen_slot_start.go
+imcsystem sdk/kronk/model/caching.go
+imcsystem sdk/kronk/model/caching_imc.go
+imcsystem sdk/kronk/model/caching_imc_hash.go
+imcsystem sdk/kronk/model/batchgen_resident.go
+imcsystem sdk/kronk/model/imc_defer.go
+imcsystem sdk/kronk/model/imc_eager.go
+imcsystem sdk/kronk/model/dflash2.go
+imcsystem sdk/kronk/model/internal/speculation/dflash2/sync.go
 
 bucky sdk/bucky
 bucky go.mod

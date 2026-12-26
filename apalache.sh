@@ -121,6 +121,7 @@ run imc AIMCPublication AIMCPublication induction IndInit
 run imc RenderIdentity RenderIdentity 9
 run imc DraftSave DraftSave 26
 run imcsystem AIMCSystemPool IMCSystemPool induction+rules IndInit ImmutableStep,PinnedUnchangedStep
+run imcsystem ASystemSeed SystemSeed induction+rules IndInit
 run batch ABatchEngine ABatchEngine induction
 run batch ABatchEngine BatchEngineEmpty induction
 run batchseq ABatchSeq ABatchSeq induction

@@ -39,6 +39,7 @@ RUNS=(
   "imc DraftSave DraftSave.cfg"
   "imcsystem MCIMCSystemPool IMCSystemPool.cfg"
   "imcsystem MCIMCSystemPool IMCSystemPoolLive.cfg"
+  "imcsystem SystemSeed SystemSeed.cfg"
   "batch MCBatchEngine BatchEngine.cfg"
   "batch MCBatchEngine BatchEngineLive.cfg"
   "batch MCBatchEngine BatchEngineLiveQueue.cfg"
