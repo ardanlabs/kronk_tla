@@ -62,6 +62,8 @@ RUNS=(
   "speech SpeechOutput SpeechOutput.cfg"
   "media MCMediaPrepare MediaPrepare.cfg"
   "media MCMediaPrepare MediaPrepareLive.cfg"
+  "media MediaTransfer MediaTransfer.cfg"
+  "media MediaTransfer MediaTransferPrep.cfg"
   "lifecycle MCLifecycle Lifecycle.cfg"
   "lifecycle MCLifecycle LifecycleLive.cfg"
 )

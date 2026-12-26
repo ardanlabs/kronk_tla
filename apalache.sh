@@ -130,6 +130,7 @@ run batchseq ABatchSeq ABatchSeq induction
 run batchseq DeadEngine DeadEngineBase 10
 run batchseq DeadEngine DeadEngine 17
 run media AMediaPrepare MediaPrepare induction
+run media MediaTransfer AMediaTransfer 13
 run speech ASpeech Speech induction
 run speech ASpeechOutput SpeechOutput 21 --next=ReadRace --inv=Safety
 # InitRetryable uses ENABLED; only TLC checks that clause.

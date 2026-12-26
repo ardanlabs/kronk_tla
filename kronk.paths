@@ -89,8 +89,11 @@ media sdk/kronk/model/batchgen_schedule.go
 media sdk/kronk/model/batchgen_finish.go
 media sdk/kronk/model/batchgen_shutdown.go
 media sdk/kronk/model/batchgen_media_transfer.go
+media sdk/kronk/model/batch_ext.go
 media sdk/kronk/model/batchgen_prefill_media.go
 media sdk/kronk/model/batchgen_decode.go
+media sdk/kronk/model/batchgen_plan.go
+media sdk/tools/libs/libs.go
 
 imc go.mod
 imc sdk/kronk/imc
