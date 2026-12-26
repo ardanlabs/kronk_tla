@@ -317,7 +317,7 @@ run in ordinary CI alongside the reproduced cases.
 | `IMCSystemPool` | `DraftPaired`, `EmptyEntryClean` | Once a System target commits, its build replaces or clears the previous prompt's draft, and an aborted build empties both stores, even after cancellation. |
 | `SystemSeed` | `PinsCounted`, `SystemPure`, `WorkingConsistent`, `DeferredHasFallback` | A request restarted from a System prefix releases its pin once, leaves the prefix unchanged and publishes or clears its own session. |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
-| `DeadEngine` | `NoDeadHit` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation. Fails: `Kronk.Ready` reads only the unload state. |
+| `DeadEngine` | `NoDeadHit` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation. Fails: `Kronk.Ready` reads only the unload state. Reported in [#1346](https://github.com/ardanlabs/kronk/issues/1346). |
 | `MediaTransfer` | `DecodedIsStaged`, `NoOrderFailure`, `ProjectionReleased` | A tray decodes exactly the rows staged for it, direct media is its last contribution, and each projection is freed while its chunks are alive. |
 
 `DeadEngine` adds the pool and Kronk admission to `BatchSeq` and fails in
