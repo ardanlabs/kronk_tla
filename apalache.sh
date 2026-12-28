@@ -114,6 +114,9 @@ run pool APoolEngine APoolEngine induction IndInv AcquireReadyStep
 run pool APoolEngine ColdLoadCap 16 --next=ColdLoadStep
 run pool LateJoin LateJoin 33
 run pool ExpiryRace ExpiryRace 24
+# Both pools' environment steps and the four steps of evictOneIdle. Five
+# reach every state; the sixth is the eviction after selectEvictionVictim,
+# which only a selection that ignores the budget can take here.
 run pool SharedBudget SharedBudget 6
 run admission AAdmission Admission induction+rules IndInv NoNewEntryStep,CancellationWinsStep
 run admission AAdmission AAdmission induction+rules IndInv NoNewEntryStep,CancellationWinsStep
@@ -127,14 +130,17 @@ run batch ABatchEngine ABatchEngine induction
 run batch ABatchEngine BatchEngineEmpty induction
 run batch ToolBatch ToolBatch 8
 run batchseq ABatchSeq ABatchSeq induction
-# TLC explores both completely. The engine failure takes 16 steps, where
-# NoDeadHit fails; ten steps of the rules that hold take under a minute.
+# TLC explores both completely. Ten steps of the pool and Kronk rules take
+# under a minute. A caller comes back with the evaluation error after 21
+# steps, out of reach of a bounded search, so NoDeadHit and NoHitAfterError
+# are proved by induction on top of the BatchSeq proof.
 run batchseq DeadEngine DeadEngineBase 10
-run batchseq DeadEngine DeadEngine 17
+run batchseq ADeadEngine DeadEngine induction
 run media AMediaPrepare MediaPrepare induction
 run media MediaTransfer AMediaTransfer 13
 run speech ASpeech Speech induction
 run speech ASpeechOutput SpeechOutput 21 --next=ReadRace --inv=Safety
+run speech ADeadSpeech DeadSpeech induction+rules
 # InitRetryable uses ENABLED; only TLC checks that clause.
 run bucky ABucky Bucky induction
 run bucky ABuckyStream BuckyStream induction+rules

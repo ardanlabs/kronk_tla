@@ -19,10 +19,22 @@
 (* the decode error and every later run gets that error from beginSubmit   *)
 (* (batchseq_engine.go, decision_scheduler.go; BatchSeqKnown.cfg records   *)
 (* this as intended "until the model is loaded again").  The question here *)
-(* is who loads it again.  Kronk.Ready reads only krn.state, which only    *)
-(* unload changes, so handleReady keeps answering true.                    *)
+(* is who loads it again.  Kronk.Ready asks Model.Ready as well as         *)
+(* krn.state, and Model.Ready is false once the engine's admission channel *)
+(* is closed.  handleReady then sends the next Acquire to the flight,      *)
+(* which retires the handle.  terminate closes admission before it answers *)
+(* the jobs of the failed evaluation, so a caller that has the error and   *)
+(* comes back for the same key is not given this handle again.             *)
 (*                                                                         *)
 (* Steps that merge several Go statements:                                 *)
+(*   - Ready is one look.  Kronk.Ready holds krn.shutdown from the         *)
+(*     krn.state read to the end of Model.Ready, and unload writes         *)
+(*     krn.state under that lock.  Model.Ready reads Model.unloaded and    *)
+(*     the admission channel in one section of readyMu, and Model.Unload   *)
+(*     stores unloaded under readyMu.  Neither value Ready has read can    *)
+(*     change before its last read, so the answer is the one a single      *)
+(*     look at that moment gives.  The channel is not behind either lock:  *)
+(*     it can close right after the look.                                  *)
 (*   - A lookup reads the cache and Ready in one step, at the Ready read.  *)
 (*     An engine failure is permanent, so a handle that was dead at the    *)
 (*     cache read is dead at the Ready read.  Hits on an entry removed     *)
@@ -40,9 +52,12 @@
 (* no longer tracked once the handle is retired), idle expiry (an          *)
 (* Invalidate at any moment covers the callback it starts; a hit also      *)
 (* refreshes the deadline, which this model cannot show), Shutdown, and    *)
-(* the speech engine, whose shutdown(err) has the same shape (Speech.tla). *)
-(* Each flight is modelled per caller; singleflight shares the same reads. *)
-(* A request identity is used once.                                        *)
+(* the speech engine, which speech/DeadSpeech.tla checks the same way.     *)
+(* Each flight is modelled per caller.  A caller that joins another        *)
+(* caller's flight shares its read, which may be older than the join.      *)
+(* A request identity makes one call.  A caller whose call returned the    *)
+(* fatal evaluation error calls Acquire once more; that second Acquire is  *)
+(* followed as far as the handle it returns.                               *)
 (*                                                                         *)
 (* Run:  the command is at the top of DeadEngine.cfg and                   *)
 (* DeadEngineBase.cfg                                                      *)
@@ -73,9 +88,11 @@ VARIABLES
     \* @type: Int -> Str;
     apc,      \* apc[r]: where r is in Pool.Acquire and Kronk admission
     \* @type: Int -> Bool;
-    dead      \* dead[r]: the engine had ended when Acquire gave r the handle
+    dead,     \* dead[r]: the engine had ended when Acquire gave r the handle
+    \* @type: Int -> Bool;
+    retry     \* retry[r]: r has the fatal evaluation error and acquired again
 
-poolVars == <<kstate, entry, evpc, apc, dead>>
+poolVars == <<kstate, entry, evpc, apc, dead, retry>>
 
 \* @type: (Set(a)) => Set(Seq(a));
 UpToTwo(S) == {<<>>} \cup {<<x>> : x \in S} \cup {<<x, y>> : x, y \in S}
@@ -95,6 +112,7 @@ PoolTypeOK ==
     /\ apc \in [Requests -> {"fast", "flight", "deliver", "hit", "in", "out",
                              "refused", "gone"}]
     /\ dead \in [Requests -> BOOLEAN]
+    /\ retry \in [Requests -> BOOLEAN]
 
 Begin ==
     /\ Init
@@ -103,14 +121,16 @@ Begin ==
     /\ evpc = "none"
     /\ apc = [r \in Requests |-> "fast"]
     /\ dead = [r \in Requests |-> FALSE]
+    /\ retry = [r \in Requests |-> FALSE]
 
 \* terminate has closed admission with the evaluation error.  From here
 \* beginSubmit refuses every run with that error; nothing reopens it.
 EngineDead == ~accepting /\ engErr = "decode"
 
-\* sdk/kronk/kronk.go: Ready is krn.state == modelReady under krn.shutdown.
-\* sdk/pool/engine/acquire.go: handleReady calls it.
-HandleReady == kstate = "ready"
+\* sdk/kronk/kronk.go: Ready is krn.state == modelReady and Model.Ready,
+\* both under krn.shutdown.  sdk/pool/engine/acquire.go: handleReady calls
+\* it.
+HandleReady == kstate = "ready" /\ ModelReady
 
 \* Kronk.activeStreams > 0.
 Busy == \E r \in Requests : apc[r] = "in"
@@ -129,14 +149,19 @@ AcquireFast(r) ==
     /\ IF entry = "cached" /\ HandleReady
        THEN Hit(r)
        ELSE apc' = [apc EXCEPT ![r] = "flight"] /\ UNCHANGED dead
-    /\ UNCHANGED <<vars, kstate, entry, evpc>>
+    /\ UNCHANGED <<vars, kstate, entry, evpc, retry>>
 
 \* The shared load.  A ready entry goes to delivery.  A closed one is
 \* retired with InvalidateSync; r then gets an error or a replacement, not
 \* this handle.  While the entry is evicting the flight waits on its ticket.
+\* singleflight can also give r the answer of a flight that found the entry
+\* ready before r joined: r goes to delivery without a read of its own.
 AcquireFlight(r) ==
     /\ apc[r] = "flight"
     /\ \/ /\ entry = "cached" /\ HandleReady
+          /\ apc' = [apc EXCEPT ![r] = "deliver"]
+          /\ UNCHANGED <<entry, evpc>>
+       \/ /\ \E q \in Requests \ {r} : apc[q] = "deliver"
           /\ apc' = [apc EXCEPT ![r] = "deliver"]
           /\ UNCHANGED <<entry, evpc>>
        \/ /\ entry = "cached" /\ ~HandleReady
@@ -146,7 +171,7 @@ AcquireFlight(r) ==
        \/ /\ entry = "retired"
           /\ apc' = [apc EXCEPT ![r] = "gone"]
           /\ UNCHANGED <<entry, evpc>>
-    /\ UNCHANGED <<vars, kstate, dead>>
+    /\ UNCHANGED <<vars, kstate, dead, retry>>
 
 \* After the flight: GetEntryQuietly, then handleReady.  A miss retries the
 \* flight; Go allows one retry and further attempts stand for new calls.
@@ -155,17 +180,19 @@ AcquireDeliver(r) ==
     /\ IF entry = "cached" /\ HandleReady
        THEN Hit(r)
        ELSE apc' = [apc EXCEPT ![r] = "flight"] /\ UNCHANGED dead
-    /\ UNCHANGED <<vars, kstate, entry, evpc>>
+    /\ UNCHANGED <<vars, kstate, entry, evpc, retry>>
 
 -----------------------------------------------------------------------------
 (* Kronk.Embeddings, Rerank or Decision on the handle Acquire returned. *)
 
 \* acquireAdmission: one section of krn.shutdown.  A closed handle answers
-\* ErrModelUnavailable.
+\* ErrModelUnavailable.  It reads krn.state only, not Model.Ready.  A second
+\* Acquire ends at the handle it returns.
 Admit(r) ==
     /\ apc[r] = "hit"
+    /\ ~retry[r]
     /\ apc' = [apc EXCEPT ![r] = IF kstate = "ready" THEN "in" ELSE "refused"]
-    /\ UNCHANGED <<vars, kstate, entry, evpc, dead>>
+    /\ UNCHANGED <<vars, kstate, entry, evpc, dead, retry>>
 
 \* The model call inside nonStreaming.
 Call(r) ==
@@ -178,6 +205,17 @@ Release(r) ==
     /\ apc[r] = "in"
     /\ pc[r] = "done"
     /\ apc' = [apc EXCEPT ![r] = "out"]
+    /\ UNCHANGED <<vars, kstate, entry, evpc, dead, retry>>
+
+\* The call returned the fatal evaluation error, which the caller has once
+\* releaseAdmission has run, and the caller asks the pool for the same key
+\* again.
+Reacquire(r) ==
+    /\ apc[r] = "out"
+    /\ outcome[r] \in FatalResults
+    /\ ~retry[r]
+    /\ apc' = [apc EXCEPT ![r] = "fast"]
+    /\ retry' = [retry EXCEPT ![r] = TRUE]
     /\ UNCHANGED <<vars, kstate, entry, evpc, dead>>
 
 -----------------------------------------------------------------------------
@@ -189,7 +227,7 @@ Invalidate ==
     /\ entry = "cached"
     /\ entry' = "evicting"
     /\ evpc' = "read"
-    /\ UNCHANGED <<vars, kstate, apc, dead>>
+    /\ UNCHANGED <<vars, kstate, apc, dead, retry>>
 
 \* eviction: active streams, or UnloadIfIdle returns (false, nil).
 \* restoreAfterFailedEviction puts the entry back.
@@ -198,7 +236,7 @@ EvictBusy ==
     /\ Busy
     /\ entry' = "cached"
     /\ evpc' = "none"
-    /\ UNCHANGED <<vars, kstate, apc, dead>>
+    /\ UNCHANGED <<vars, kstate, apc, dead, retry>>
 
 \* unload: idle under krn.shutdown, so state = modelUnloading.  A handle
 \* whose earlier cleanup failed takes the same path.
@@ -208,14 +246,14 @@ EvictClose ==
     /\ kstate \in {"ready", "failed"}
     /\ kstate' = "unloading"
     /\ evpc' = "model"
-    /\ UNCHANGED <<vars, entry, apc, dead>>
+    /\ UNCHANGED <<vars, entry, apc, dead, retry>>
 
 \* unload calls Model.Unload.
 EvictUnload ==
     /\ evpc = "model"
     /\ UnloadMark
     /\ evpc' = "wait"
-    /\ UNCHANGED <<kstate, entry, apc, dead>>
+    /\ UNCHANGED <<kstate, entry, apc, dead, retry>>
 
 \* Model.Unload runs; the callback's five seconds can end it.
 EvictModel ==
@@ -230,7 +268,7 @@ EvictDone ==
     /\ kstate' = "unloaded"
     /\ entry' = "retired"
     /\ evpc' = "none"
-    /\ UNCHANGED <<vars, apc, dead>>
+    /\ UNCHANGED <<vars, apc, dead, retry>>
 
 \* unload stores modelUnloadFailed; restoreAfterFailedEviction.
 EvictFailed ==
@@ -239,7 +277,7 @@ EvictFailed ==
     /\ kstate' = "failed"
     /\ entry' = "cached"
     /\ evpc' = "none"
-    /\ UNCHANGED <<vars, apc, dead>>
+    /\ UNCHANGED <<vars, apc, dead, retry>>
 
 \* processLoop: the engine goroutine of BatchSeq.tla.
 Engine == EngineStep(Plans) /\ UNCHANGED poolVars
@@ -247,7 +285,7 @@ Engine == EngineStep(Plans) /\ UNCHANGED poolVars
 Step ==
     \/ \E r \in Requests :
           \/ AcquireFast(r) \/ AcquireFlight(r) \/ AcquireDeliver(r)
-          \/ Admit(r) \/ Call(r) \/ Release(r)
+          \/ Admit(r) \/ Call(r) \/ Release(r) \/ Reacquire(r)
     \/ Engine
     \/ Invalidate \/ EvictBusy \/ EvictClose \/ EvictUnload \/ EvictModel
     \/ EvictDone \/ EvictFailed
@@ -269,5 +307,13 @@ RetireOnlyAfterCleanup == entry = "retired" => kstate = "unloaded" /\ ctxFreed
 \* A same-key Acquire must not hand out a handle whose engine has already
 \* ended: every call on it gets the old evaluation error.  The handle is
 \* not a lease (20.5.2), so an engine that fails after the hit is allowed.
+\* Ready reads the channel terminate closes, so this holds wherever a
+\* lookup calls handleReady before it returns the entry.
 NoDeadHit == \A r \in Requests : ~dead[r]
+
+\* terminate: "Close admission before any caller can observe the failure
+\* and reacquire."  A caller that has the fatal evaluation error from this
+\* handle and calls Acquire for the same key again gets a replacement or
+\* an error, not this handle.
+NoHitAfterError == \A r \in Requests : retry[r] => apc[r] # "hit"
 =============================================================================

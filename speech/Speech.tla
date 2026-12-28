@@ -471,9 +471,11 @@ Idle ==
 -----------------------------------------------------------------------------
 (* Model.Unload, as far as the speech runtime is concerned. *)
 
-\* unloadMu.TryLock, check unloadComplete, unloaded.Store(true). A concurrent
-\* call returns busy, a completed one returns nil; neither changes state.
-\* Only cleanup is retried, never admission.
+\* unloadMu.TryLock, check unloadComplete, unloaded.Store(true) under readyMu
+\* (so a Model.Ready probe never reads m.speech once cleanup may free it;
+\* DeadSpeech.tla has the probe). A concurrent call returns busy, a
+\* completed one returns nil; neither changes state. Only cleanup is
+\* retried, never admission.
 UnloadMark ==
     /\ upc \in {"idle", "failed"}
     /\ unloaded' = TRUE

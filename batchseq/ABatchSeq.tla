@@ -36,10 +36,17 @@ Jobs ==
           /\ pc[r] = "enqOk" /\ res[r] = "none" =>
                  r \in Range(queue) \cup Range(active) \cup EntryJobs
 
+\* terminate holds the failed schedule and the rest of the active jobs
+\* until it has closed admission; no other path brings it a job.
 Ownership ==
-    /\ epc \in {"recv", "termFlag", "term", "termWait", "exited"} => active = <<>>
-    /\ epc \notin {"chk", "eval", "store", "finish"} => entries = <<>>
-    /\ epc \in {"termWait", "exited"} => ~accepting
+    /\ epc \in {"recv", "termWait", "exited"} => active = <<>>
+    /\ epc \notin {"chk", "eval", "store", "finish", "termFlag", "term", "termJobs"}
+       => entries = <<>>
+    /\ epc \in {"termFlag", "term"} /\ termErr # "decode"
+       => active = <<>> /\ entries = <<>>
+    /\ epc = "termJobs" => termErr = "decode"
+    /\ epc \in {"termJobs", "termWait", "exited"} => ~accepting
+    /\ accepting <=> engErr = "none"
     /\ epc = "exited" => submitters = 0
     /\ epc \in {"termFlag", "term"} => stopped \/ termErr = "decode"
 
@@ -81,6 +88,7 @@ IndInv ==
     /\ SubmittersMatch
     /\ StreamsMatch
     /\ FatalStopsWork
+    /\ FatalMeansClosed
     /\ QuiescentClean
     /\ StopMeansExited
     /\ NoUseAfterFree

@@ -15,12 +15,18 @@
 (* racing eviction can win before the lookup or retire the result before  *)
 (* admission. Count active use from the admission lock through release,    *)
 (* including the permit wait.                                              *)
+(* Kronk.Ready also asks Model.Ready, which is false once Model.Unload     *)
+(* starts or the inference engine closes its admission. Kronk leaves       *)
+(* modelReady before it calls Model.Unload, so the handle state covers the *)
+(* first. The second, an engine that ends after a fatal evaluation, is     *)
+(* left out here; batchseq/DeadEngine has it.                              *)
 (* Left out: caller cancellation, overlapping Shutdown calls, deadline     *)
 (* errors, the 64-attempt bound, GPU placement and LRU order. Use one RAM  *)
 (* budget, no foreign reservations and a snapshot of idle candidates.      *)
 (* ExpiryRace separates the TTL miss from physical removal.                *)
-(* SharedBudget splits the cap check from the idle scan so another pool   *)
-(* can reserve memory in between.                                         *)
+(* SharedBudget splits evictOneIdle into the idle read, the budget probe   *)
+(* at the first idle entry, the selection and the invalidation, so another *)
+(* pool can reserve memory in between.                                     *)
 (*                                                                         *)
 (* Run:  the command is at the top of PoolEngine.cfg and PoolEngineLive.cfg *)
 (***************************************************************************)
@@ -333,9 +339,12 @@ TryReserveSlot(c) ==
     /\ UNCHANGED <<cache, live, zombie, tickets, reserved, loading, items, rejected, active,
                    evState, evErr, key, victim, watch, stale, lastErr, retried, leader, shut, spc>>
 
-\* evictOneIdle rechecks capacity before invalidating. ReclaimCandidate
-\* prefers the smallest single fit; otherwise abstract the coldest member
-\* of a feasible group by any idle candidate. No eviction if all fall short.
+\* evictOneIdle rechecks capacity before invalidating. At a cap hit it
+\* takes the first idle entry when the load already fits the budget; the
+\* probe and the selection read the same balances in this one step.
+\* ReclaimCandidate prefers the smallest single fit; otherwise abstract
+\* the coldest member of a feasible group by any idle candidate. No
+\* eviction if all fall short.
 PickVictim(c) ==
     LET idle == {v \in cache \ {key[c]} : active[v] = 0}
         deficit == Used + Size[key[c]] - Budget

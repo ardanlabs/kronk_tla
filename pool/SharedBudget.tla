@@ -2,8 +2,9 @@
 \* sdk/pool/engine/eviction.go: refine PoolEngine.PickVictim at a cap hit.
 \* One active resident fills the local pool. A second pool can reserve RAM
 \* through the same resman.Manager, but its entries cannot be evicted here.
-\* Start after tryReserveSlot fails. No other local loads, new streams, TTL,
-\* shutdown or unload failures. The local slot stays full until eviction.
+\* Start in evictOneIdle after tryReserveSlot fails. No other local loads,
+\* new streams, TTL, shutdown or unload failures. The local slot stays full
+\* until eviction, so the hasRoom recheck under ticketsMu never returns early.
 EXTENDS Integers
 
 CONSTANTS
@@ -23,8 +24,6 @@ ASSUME /\ Resident > 0 /\ Incoming > 0 /\ Foreign > 0
 VARIABLES
     \* @type: Str;
     pc,
-    \* @type: Bool;
-    capOnly,
     \* @type: Int;
     other,       \* RAM reserved by the second pool
     \* @type: Bool;
@@ -32,11 +31,10 @@ VARIABLES
     \* @type: Bool;
     feasibleIdle \* history: was the resident ever idle while eviction could help?
 
-vars == <<pc, capOnly, other, active, feasibleIdle>>
+vars == <<pc, other, active, feasibleIdle>>
 
 Init ==
-    /\ pc = "cap"
-    /\ capOnly = FALSE
+    /\ pc = "scan"
     /\ other = 0
     /\ active = TRUE
     /\ feasibleIdle = FALSE
@@ -46,7 +44,7 @@ ReserveForeign ==
     /\ pc \notin {"busy", "evicted"}
     /\ other = 0
     /\ other' = Foreign
-    /\ UNCHANGED <<pc, capOnly, active, feasibleIdle>>
+    /\ UNCHANGED <<pc, active, feasibleIdle>>
 
 \* Last request releases admission. Foreign pressure only increases here,
 \* so this is the first and best chance to fit after reclaiming Resident.
@@ -55,27 +53,31 @@ ReleaseAdmission ==
     /\ active
     /\ active' = FALSE
     /\ feasibleIdle' = (other + Incoming <= Budget)
-    /\ UNCHANGED <<pc, capOnly, other>>
+    /\ UNCHANGED <<pc, other>>
 
-\* evictOneIdle: ReclaimCandidate(req, nil) unlocks before cache.Coldest.
-CheckCapOnly ==
-    /\ pc = "cap"
-    /\ capOnly' = (Resident + other + Incoming <= Budget)
-    /\ pc' = "scan"
-    /\ UNCHANGED <<other, active, feasibleIdle>>
-
-\* ActiveStreams is read once during the scan. With no idle entry the
-\* selection returns busy. The fast path skips selectEvictionVictim.
+\* evictOneIdle: the cache.Coldest loop reads ActiveStreams once. A busy
+\* resident leaves the idle list empty, and selectEvictionVictim returns
+\* ErrServerBusy for an empty list whatever the balances are.
 ScanIdle ==
     /\ pc = "scan"
-    /\ pc' = IF active THEN "busy" ELSE IF capOnly THEN "victim" ELSE "select"
-    /\ UNCHANGED <<capOnly, other, active, feasibleIdle>>
+    /\ pc' = IF active THEN "busy" ELSE "probe"
+    /\ UNCHANGED <<other, active, feasibleIdle>>
+
+\* evictOneIdle, at the first idle entry: ReclaimCandidate(req, nil) holds
+\* only the manager's lock, after the ActiveStreams read. If the load fits
+\* beside every reservation the item cap is the sole limit and this entry
+\* is the victim. Otherwise it joins the idle list for the selection.
+ReclaimCandidate ==
+    /\ pc = "probe"
+    /\ pc' = IF Resident + other + Incoming <= Budget THEN "victim" ELSE "select"
+    /\ UNCHANGED <<other, active, feasibleIdle>>
 
 \* selectEvictionVictim: ReclaimCandidate(req, idle) uses current balances.
+\* Releasing the resident must make room, or the caller gets ErrServerBusy.
 SelectVictim ==
     /\ pc = "select"
     /\ pc' = IF other + Incoming <= Budget THEN "victim" ELSE "busy"
-    /\ UNCHANGED <<capOnly, other, active, feasibleIdle>>
+    /\ UNCHANGED <<other, active, feasibleIdle>>
 
 \* InvalidateSync and the callback's idle recheck through successful unload.
 \* After selection no new admission can intervene in this scenario, and
@@ -83,10 +85,10 @@ SelectVictim ==
 Evict ==
     /\ pc = "victim" /\ ~active
     /\ pc' = "evicted"
-    /\ UNCHANGED <<capOnly, other, active, feasibleIdle>>
+    /\ UNCHANGED <<other, active, feasibleIdle>>
 
 Next ==
-    \/ ReserveForeign \/ ReleaseAdmission \/ CheckCapOnly \/ ScanIdle \/ SelectVictim \/ Evict
+    \/ ReserveForeign \/ ReleaseAdmission \/ ScanIdle \/ ReclaimCandidate \/ SelectVictim \/ Evict
     \/ pc \in {"busy", "evicted"} /\ UNCHANGED vars
 
 \* Manual 20.5.2. Don't blame an eviction for pressure arriving after a

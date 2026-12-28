@@ -4,7 +4,7 @@ TLA+ models of the concurrent parts of [Kronk](https://github.com/ardanlabs/kron
 including its audio (Bucky) and image (Malina) SDKs. New TLA+ work for any of
 the three belongs here, not in the Kronk repository.
 
-The 11 subsystem directories contain 25 behavioral models written in
+The 11 subsystem directories contain 26 behavioral models written in
 [TLA+](https://lamport.azurewebsites.net/tla/tla.html). A model lists the
 steps each goroutine can take and the rules that must always hold. The TLC
 checker then tries every order in which those steps can interleave and prints
@@ -289,15 +289,6 @@ Then decide which side is wrong:
 
 ## Findings so far
 
-`pool/SharedBudget.cfg` fails `UsefulEviction` on Kronk
-[`c8252b093`](https://github.com/ardanlabs/kronk/commit/c8252b093e29e5d3952af1644f4adb42fa5bc857).
-Two pools share 19 GiB. The first pool hits its one-item cap and checks that
-a 14 GiB load fits alongside its active 4 GiB model. The second pool reserves
-6 GiB before the model goes idle. The first pool unloads it anyway, then
-returns `ErrServerBusy`: even an empty local pool has only 13 GiB available.
-In a controlled Go test, moving the second reservation before the budget
-check kept the resident cached. Both orders returned the same error.
-
 Reproduced against Kronk and filed:
 
 | Finding                                                             | Rule                            | Status                                                         |
@@ -314,6 +305,8 @@ Reproduced against Kronk and filed:
 | A callback unloading another handle waited past the request deadline | `malina`: `RequestEnds`        | Fixed [#1319](https://github.com/ardanlabs/kronk/issues/1319) |
 | Retrying a cancelled append saved the previous DFlash2 draft with a longer target | `imc`: `SavedPair` | Fixed [#1320](https://github.com/ardanlabs/kronk/issues/1320) |
 | Cancelling a System cache replacement paired the new target with the previous prompt's DFlash2 draft | `imcsystem`: `DraftPaired` | Fixed [#1341](https://github.com/ardanlabs/kronk/issues/1341) |
+| The pool kept returning a handle whose embedding, rerank or Decision engine had ended | `batchseq`: `NoDeadHit` | Fixed [#1346](https://github.com/ardanlabs/kronk/issues/1346) |
+| A cap hit unloaded an idle model that could not make room under a shared memory budget | `pool`: `UsefulEviction` | Fixed [#1347](https://github.com/ardanlabs/kronk/issues/1347) |
 
 `Unload` closes admission before waiting for callers it has already counted.
 Those callers can finish while the handle drains. A timeout during this wait
@@ -336,6 +329,7 @@ run in ordinary CI alongside the reproduced cases.
 | `InterruptedUnload` | `CanRetryUnload` | Cleanup can be retried after it times out. |
 | `LateJoin` | `NoRetiredResult` | An acquire started after successful invalidation cannot receive the unloaded handle. |
 | `ExpiryRace` | `FreshWait` | After a deadline refresh, the next 10 ms tick wakes the caller to retry the cache hit. Fixed in [#1334](https://github.com/ardanlabs/kronk/pull/1334). |
+| `SharedBudget` | `UsefulEviction` | At an item-cap hit, an idle model is unloaded only if it was idle while unloading it could make room for the load, even when another pool reserves from the same budget. |
 | `BatchEngineEmpty` | `EmptyRejected`, `JobTerminates` | Reject an empty prompt before submission without needing cancellation or shutdown. |
 | `ResetPCM` | `FreshFrame` | After reset, a new PCM frame contains no byte from the previous session, even with an empty queue. |
 | `CachedMalina` | `NoDeadHit` | A same-ID cache hit cannot return a handle already closed by a native failure. |
@@ -345,16 +339,33 @@ run in ordinary CI alongside the reproduced cases.
 | `IMCSystemPool` | `DraftPaired`, `EmptyEntryClean` | Once a System target commits, its build replaces or clears the previous prompt's draft, and an aborted build empties both stores, even after cancellation. |
 | `SystemSeed` | `PinsCounted`, `SystemPure`, `WorkingConsistent`, `DeferredHasFallback` | A request restarted from a System prefix releases its pin once, leaves the prefix unchanged and publishes or clears its own session. |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
-| `DeadEngine` | `NoDeadHit` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation. Fails: `Kronk.Ready` reads only the unload state. Reported in [#1346](https://github.com/ardanlabs/kronk/issues/1346). |
+| `DeadEngine` | `NoDeadHit`, `NoHitAfterError` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation, and a caller that has the evaluation error is not given the same handle again. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). |
+| `DeadSpeech` | `NoDeadHit`, `NoHitAfterFailure` | A same-key acquire cannot return a Kronk handle whose speech engine a native failure has shut down, and once any caller has that failure no acquire returns the handle. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). |
 | `MediaTransfer` | `DecodedIsStaged`, `NoOrderFailure`, `ProjectionReleased` | A tray decodes exactly the rows staged for it, direct media is its last contribution, and each projection is freed while its chunks are alive. |
 
-`DeadEngine` adds the pool and Kronk admission to `BatchSeq` and fails in
-the ordinary suite. On Kronk `b18818d2f`, an injected evaluation error ended
-the embedding engine. The pool then returned the same handle to 20 requests
-sent 100 ms apart with a 500 ms idle timeout, and each got the first
-request's error. The handle was replaced after `InvalidateSync` or after
-an idle timeout with no requests. No native failure was observed on a real
-model.
+`DeadEngine` adds the pool and Kronk admission to `BatchSeq`. `NoDeadHit`
+failed in the ordinary suite until [#1348](https://github.com/ardanlabs/kronk/pull/1348).
+On Kronk `b18818d2f`, an injected evaluation error ended the embedding
+engine. The pool then returned the same handle to 20 requests sent 100 ms
+apart with a 500 ms idle timeout, and each got the first request's error.
+The handle was replaced after `InvalidateSync` or after an idle timeout with
+no requests. No native failure was observed on a real model.
+
+Since the fix, `Kronk.Ready` also asks the model, which answers false once
+its engine has closed admission, and the next acquire retires the handle.
+The engine closes admission before it answers the jobs of the failed
+evaluation. `BatchSeq` checks that order (`FatalMeansClosed`), and
+`NoHitAfterError` follows a caller that has the error back into the pool.
+Both `DeadEngine` rules run in `DeadEngine.cfg`. Apalache proves all three
+by induction (`ABatchSeq`, `ADeadEngine`).
+
+`DeadSpeech` adds the same two layers to `Speech`. The speech engine did
+not change in #1348: it already stopped before it answered the failed job.
+With `Kronk.Ready` as it was on Kronk `b18818d2f`, `NoDeadHit` fails in 14
+states, so the pool returned a speech handle whose engine a fatal step or a
+failed reset had shut down. That case was modeled only; no Go test or
+native failure reproduced it. Both rules hold on `2f07da19` and run in
+`DeadSpeech.cfg` and the Apalache proof (`ADeadSpeech`).
 
 `MediaTransfer` has no counterexample on Kronk `b18818d2`. It assumes that
 `mtmd_batch_transfer_output` copies rows into the destination batch
@@ -374,6 +385,20 @@ A, replace it with an equal-length prompt B, and cancel after the target
 commits but before the draft write. The next System hit for B restored B's
 target and A's draft. The rule now runs in `IMCSystemPool.cfg` and the
 Apalache proof.
+
+`UsefulEviction` failed in `SharedBudget.cfg` until
+[#1348](https://github.com/ardanlabs/kronk/pull/1348). On Kronk
+[`c8252b093`](https://github.com/ardanlabs/kronk/commit/c8252b093e29e5d3952af1644f4adb42fa5bc857)
+two pools shared 19 GiB. The first pool hit its one-item cap and checked that
+a 14 GiB load fit alongside its active 4 GiB model. The second pool reserved
+6 GiB before the model went idle. The first pool unloaded it anyway, then
+returned `ErrServerBusy`: even an empty local pool had only 13 GiB available.
+In a controlled Go test, moving the second reservation before the budget
+check kept the resident cached. Both orders returned the same error.
+`evictOneIdle` now checks the budget when it finds the first idle entry, so
+the late reservation sends the choice through `selectEvictionVictim` and the
+resident stays cached. The rule runs unchanged in `SharedBudget.cfg` and the
+bounded Apalache check.
 
 Additional historical findings:
 

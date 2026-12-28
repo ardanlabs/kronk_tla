@@ -211,7 +211,10 @@ Holders(h) == {c \in Clients : hh[c] = h /\ pc[c] \in {"check", "run", "stream",
 MStreams(h) == {c \in Clients : mstream[c] /\ hh[c] = h}
 \* The native model of h exists.
 Alive(h) == hst[h] \in {"live", "marked", "failed"}
-\* handleReady calls Kronk.Ready. Raw GetExisting does not.
+\* handleReady calls Kronk.Ready. Raw GetExisting does not. Kronk.Ready
+\* also asks Model.Ready under the same lock. For a generation model that
+\* is false only once Model.Unload has started, and Kronk leaves modelReady
+\* before it calls Model.Unload, so the handle state decides.
 Ready(k) == cache[k] # NoH /\ hst[cache[k]] = "live"
 \* Code that uses the native context may run for c: a synchronous call, the
 \* preparation of a stream, or the batch engine running c's stream.
