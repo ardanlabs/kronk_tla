@@ -140,6 +140,7 @@ run media AMediaPrepare MediaPrepare induction
 run media MediaTransfer AMediaTransfer 13
 run speech ASpeech Speech induction
 run speech ASpeechOutput SpeechOutput 21 --next=ReadRace --inv=Safety
+run speech ADeadSpeech DeadSpeech induction+rules
 # InitRetryable uses ENABLED; only TLC checks that clause.
 run bucky ABucky Bucky induction
 run bucky ABuckyStream BuckyStream induction+rules

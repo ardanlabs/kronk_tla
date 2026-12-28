@@ -4,7 +4,7 @@ TLA+ models of the concurrent parts of [Kronk](https://github.com/ardanlabs/kron
 including its audio (Bucky) and image (Malina) SDKs. New TLA+ work for any of
 the three belongs here, not in the Kronk repository.
 
-The 11 subsystem directories contain 25 behavioral models written in
+The 11 subsystem directories contain 26 behavioral models written in
 [TLA+](https://lamport.azurewebsites.net/tla/tla.html). A model lists the
 steps each goroutine can take and the rules that must always hold. The TLC
 checker then tries every order in which those steps can interleave and prints
@@ -340,6 +340,7 @@ run in ordinary CI alongside the reproduced cases.
 | `SystemSeed` | `PinsCounted`, `SystemPure`, `WorkingConsistent`, `DeferredHasFallback` | A request restarted from a System prefix releases its pin once, leaves the prefix unchanged and publishes or clears its own session. |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
 | `DeadEngine` | `NoDeadHit`, `NoHitAfterError` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation, and a caller that has the evaluation error is not given the same handle again. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). |
+| `DeadSpeech` | `NoDeadHit`, `NoHitAfterFailure` | A same-key acquire cannot return a Kronk handle whose speech engine a native failure has shut down, and once any caller has that failure no acquire returns the handle. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). |
 | `MediaTransfer` | `DecodedIsStaged`, `NoOrderFailure`, `ProjectionReleased` | A tray decodes exactly the rows staged for it, direct media is its last contribution, and each projection is freed while its chunks are alive. |
 
 `DeadEngine` adds the pool and Kronk admission to `BatchSeq`. `NoDeadHit`
@@ -357,6 +358,14 @@ evaluation. `BatchSeq` checks that order (`FatalMeansClosed`), and
 `NoHitAfterError` follows a caller that has the error back into the pool.
 Both `DeadEngine` rules run in `DeadEngine.cfg`. Apalache proves all three
 by induction (`ABatchSeq`, `ADeadEngine`).
+
+`DeadSpeech` adds the same two layers to `Speech`. The speech engine did
+not change in #1348: it already stopped before it answered the failed job.
+With `Kronk.Ready` as it was on Kronk `b18818d2f`, `NoDeadHit` fails in 14
+states, so the pool returned a speech handle whose engine a fatal step or a
+failed reset had shut down. That case was modeled only; no Go test or
+native failure reproduced it. Both rules hold on `2f07da19` and run in
+`DeadSpeech.cfg` and the Apalache proof (`ADeadSpeech`).
 
 `MediaTransfer` has no counterexample on Kronk `b18818d2`. It assumes that
 `mtmd_batch_transfer_output` copies rows into the destination batch

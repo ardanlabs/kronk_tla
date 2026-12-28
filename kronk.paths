@@ -81,6 +81,12 @@ speech sdk/kronk/model/speech.go
 speech sdk/kronk/model/speech_engine.go
 speech sdk/kronk/model/internal/speech
 speech sdk/kronk/model/model.go
+speech sdk/pool/engine/acquire.go
+speech sdk/pool/engine/eviction.go
+speech sdk/pool/engine/pool.go
+speech sdk/kronk/kronk.go
+speech sdk/kronk/admission.go
+speech sdk/kronk/concurrency.go
 
 media go.mod
 media sdk/kronk/model/media_bitmap.go
