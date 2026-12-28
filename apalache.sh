@@ -130,10 +130,12 @@ run batch ABatchEngine ABatchEngine induction
 run batch ABatchEngine BatchEngineEmpty induction
 run batch ToolBatch ToolBatch 8
 run batchseq ABatchSeq ABatchSeq induction
-# TLC explores both completely. The engine failure takes 16 steps, where
-# NoDeadHit fails; ten steps of the rules that hold take under a minute.
+# TLC explores both completely. Ten steps of the pool and Kronk rules take
+# under a minute. A caller comes back with the evaluation error after 21
+# steps, out of reach of a bounded search, so NoDeadHit and NoHitAfterError
+# are proved by induction on top of the BatchSeq proof.
 run batchseq DeadEngine DeadEngineBase 10
-run batchseq DeadEngine DeadEngine 17
+run batchseq ADeadEngine DeadEngine induction
 run media AMediaPrepare MediaPrepare induction
 run media MediaTransfer AMediaTransfer 13
 run speech ASpeech Speech induction

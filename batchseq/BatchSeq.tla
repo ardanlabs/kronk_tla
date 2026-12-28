@@ -163,11 +163,16 @@ Range(s) == {s[i] : i \in DOMAIN s}
 EntryJobs == {e[1] : e \in Range(entries)}
 
 \* Results a job can be completed with, and outcomes a call can return.
-\*   "decode"      the shared decode this request took part in failed
+\*   "decode"      the shared decode this request took part in failed and
+\*                 ended the engine
+\*   "recovered"   the decode it took part in failed and the engine went on
 \*   "collateral"  a decode this request took no part in failed
 \*   "unloading"   beginActiveOperation refused the call
-Results  == {"ok", "cancel", "stopped", "decode", "collateral"}
+Results  == {"ok", "cancel", "stopped", "decode", "recovered", "collateral"}
 Outcomes == Results \cup {"unloading"}
+
+\* The error of a fatal evaluation, as a participant or a bystander gets it.
+FatalResults == {"decode", "collateral"}
 
 \* batchSeqEngine.stoppedErr: the stored error, else errBatchSeqStopped.
 StopCause == IF engErr = "decode" THEN "decode" ELSE "stopped"
@@ -237,7 +242,8 @@ StateTypes ==
     /\ engErr \in {"none", "stopped", "decode"}
     /\ submitters \in Nat
     /\ epc \in {"top", "recv", "recvChk", "collect", "schedule", "chk",
-                "eval", "store", "finish", "termFlag", "term", "termWait", "exited"}
+                "eval", "store", "finish", "termFlag", "term", "termJobs",
+                "termWait", "exited"}
     /\ termErr \in {"stopped", "decode"}
     /\ next \in [Requests -> 0..MaxItems]
     /\ outs \in [Requests -> [1..MaxItems -> Inputs \cup {NoRow}]]
@@ -481,27 +487,24 @@ PreDecodeCheck ==
 
 \* e.evaluate(schedule): the shared decode returns.  On success the row of
 \* sequence i is the input staged on sequence i, which is entries[i].
-\* A failure completes the jobs in the schedule; a fatal one also completes
-\* the rest of the active jobs and ends the loop.
+\* A retryable failure completes the jobs in the schedule and the loop goes
+\* on.  A fatal one ends the loop and completes nobody here: the jobs in the
+\* schedule and the rest of the active jobs go to terminate, which answers
+\* them after it has closed admission.
 Evaluate ==
     /\ epc = "eval"
     /\ \/ /\ epc' = "store"
           /\ UNCHANGED <<active, entries, termErr, res>>
        \/ /\ "retryable" \in DecodeFailures
-          /\ Complete(All(EntryJobs, "decode"))
+          /\ Complete(All(EntryJobs, "recovered"))
           /\ active' = SelectSeq(active, LAMBDA j : j \notin EntryJobs)
           /\ entries' = <<>>
           /\ epc' = "top"
           /\ UNCHANGED termErr
        \/ /\ "fatal" \in DecodeFailures
-          /\ Complete([r \in Requests |->
-                         IF r \in EntryJobs THEN "decode"
-                         ELSE IF r \in Range(active) THEN "collateral"
-                         ELSE "none"])
-          /\ active' = <<>>
-          /\ entries' = <<>>
           /\ termErr' = "decode"
           /\ epc' = IF runtime = "decision" THEN "termFlag" ELSE "term"
+          /\ UNCHANGED <<active, entries, res>>
     /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, admVars, submitters,
                    queue, next, outs>>
 
@@ -549,15 +552,32 @@ DecisionStop ==
     /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, admVars, submitters,
                    queue, active, entries, termErr, jobVars>>
 
-DecisionStopped == runtime = "decision" /\ epc \in {"term", "termWait", "exited"}
+DecisionStopped ==
+    runtime = "decision" /\ epc \in {"term", "termJobs", "termWait", "exited"}
 
-\* terminate: closeAdmission.
+\* terminate: closeAdmission, before any job it was given is answered.  Only
+\* a fatal evaluation gives it jobs; every other path has answered its own
+\* and arrives with none, and completing none is not a step.
 Terminate ==
     /\ epc = "term"
     /\ CloseAdmission(termErr)
-    /\ epc' = "termWait"
+    /\ epc' = IF active = <<>> /\ entries = <<>> THEN "termWait" ELSE "termJobs"
     /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, stopped, shutClosed,
                    submitters, queue, active, entries, termErr, jobVars>>
+
+\* terminate: the loop over groups.  The jobs of the failed schedule and the
+\* rest of the active jobs all get the evaluation error.
+TerminateComplete ==
+    /\ epc = "termJobs"
+    /\ Complete([r \in Requests |->
+                   IF r \in EntryJobs THEN "decode"
+                   ELSE IF r \in Range(active) THEN "collateral"
+                   ELSE "none"])
+    /\ active' = <<>>
+    /\ entries' = <<>>
+    /\ epc' = "termWait"
+    /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, admVars, submitters,
+                   queue, termErr, next, outs>>
 
 \* terminate: submitWG.Wait returns, the last drain, then the deferred
 \* close(doneCh). With admission closed and no submitter left
@@ -574,8 +594,15 @@ Exit ==
 -----------------------------------------------------------------------------
 (* Model.Unload, as far as these runtimes are concerned. *)
 
-\* unloadMu.TryLock, check unloadComplete, unloaded.Store(true). Concurrent
-\* calls return busy and calls after completion return nil without changes.
+\* Model.Ready: one section of readyMu reads Model.unloaded and then whether
+\* the engine's admissionCh is closed.  Unload stores unloaded under the
+\* same mutex, so the answer is the one a single look at the moment of its
+\* last read gives.
+ModelReady == ~unloaded /\ accepting
+
+\* unloadMu.TryLock, check unloadComplete, unloaded.Store(true) under
+\* readyMu. Concurrent calls return busy and calls after completion return
+\* nil without changes.
 UnloadMark ==
     /\ upc \in {"idle", "failed"}
     /\ unloaded' = TRUE
@@ -656,7 +683,8 @@ CallStep(r) ==
 
 EngineStep(Plans(_, _, _, _, _)) ==
     \/ LoopTop \/ Receive \/ ReceiveCheck \/ Collect \/ Schedule(Plans)
-    \/ PreDecodeCheck \/ Evaluate \/ Store \/ Finish \/ DecisionStop \/ Terminate \/ Exit
+    \/ PreDecodeCheck \/ Evaluate \/ Store \/ Finish \/ DecisionStop \/ Terminate
+    \/ TerminateComplete \/ Exit
 
 UnloadStep ==
     \/ StopFlag \/ StopCloseAdmission \/ StopCloseShutdown \/ StopWait
@@ -709,7 +737,8 @@ OkMeansComplete ==
 \* 20.5.5: "including cancellation of one participant."  A request fails
 \* only for a reason of its own: its context ended, the engine was told to
 \* stop, or the model is unloading.  Another participant's cancellation is
-\* not on the list.  ("decode" and "collateral" are DecodeFailureIsolated.)
+\* not on the list.  ("decode" and "collateral" are DecodeFailureIsolated;
+\* "recovered" is a failure of the decode the request was in.)
 OutcomeJustified ==
     \A r \in Requests :
         /\ outcome[r] = "cancel" => cancelled[r]
@@ -755,7 +784,16 @@ StreamsMatch ==
 
 \* A fatal evaluation error stops the worker even when the caller has left.
 FatalStopsWork ==
-    termErr = "decode" => epc \in {"termFlag", "term", "termWait", "exited"}
+    termErr = "decode" =>
+        epc \in {"termFlag", "term", "termJobs", "termWait", "exited"}
+
+\* terminate: "Close admission before any caller can observe the failure
+\* and reacquire."  No job is answered with a fatal evaluation error, and no
+\* call returns one, while admissionCh is open.  Model.Ready is false from
+\* the first such answer on, so a caller that comes back finds it false.
+FatalMeansClosed ==
+    \A r \in Requests :
+        res[r] \in FatalResults \/ outcome[r] \in FatalResults => ~accepting
 
 \* With no call in progress and the engine gone or waiting on an empty
 \* queue, nothing is held.  (A caller that was cancelled can leave its job
