@@ -289,15 +289,6 @@ Then decide which side is wrong:
 
 ## Findings so far
 
-`pool/SharedBudget.cfg` fails `UsefulEviction` on Kronk
-[`c8252b093`](https://github.com/ardanlabs/kronk/commit/c8252b093e29e5d3952af1644f4adb42fa5bc857).
-Two pools share 19 GiB. The first pool hits its one-item cap and checks that
-a 14 GiB load fits alongside its active 4 GiB model. The second pool reserves
-6 GiB before the model goes idle. The first pool unloads it anyway, then
-returns `ErrServerBusy`: even an empty local pool has only 13 GiB available.
-In a controlled Go test, moving the second reservation before the budget
-check kept the resident cached. Both orders returned the same error.
-
 Reproduced against Kronk and filed:
 
 | Finding                                                             | Rule                            | Status                                                         |
@@ -314,6 +305,7 @@ Reproduced against Kronk and filed:
 | A callback unloading another handle waited past the request deadline | `malina`: `RequestEnds`        | Fixed [#1319](https://github.com/ardanlabs/kronk/issues/1319) |
 | Retrying a cancelled append saved the previous DFlash2 draft with a longer target | `imc`: `SavedPair` | Fixed [#1320](https://github.com/ardanlabs/kronk/issues/1320) |
 | Cancelling a System cache replacement paired the new target with the previous prompt's DFlash2 draft | `imcsystem`: `DraftPaired` | Fixed [#1341](https://github.com/ardanlabs/kronk/issues/1341) |
+| A cap hit unloaded an idle model that could not make room under a shared memory budget | `pool`: `UsefulEviction` | Fixed [#1347](https://github.com/ardanlabs/kronk/issues/1347) |
 
 `Unload` closes admission before waiting for callers it has already counted.
 Those callers can finish while the handle drains. A timeout during this wait
@@ -336,6 +328,7 @@ run in ordinary CI alongside the reproduced cases.
 | `InterruptedUnload` | `CanRetryUnload` | Cleanup can be retried after it times out. |
 | `LateJoin` | `NoRetiredResult` | An acquire started after successful invalidation cannot receive the unloaded handle. |
 | `ExpiryRace` | `FreshWait` | After a deadline refresh, the next 10 ms tick wakes the caller to retry the cache hit. Fixed in [#1334](https://github.com/ardanlabs/kronk/pull/1334). |
+| `SharedBudget` | `UsefulEviction` | At an item-cap hit, an idle model is unloaded only if it was idle while unloading it could make room for the load, even when another pool reserves from the same budget. |
 | `BatchEngineEmpty` | `EmptyRejected`, `JobTerminates` | Reject an empty prompt before submission without needing cancellation or shutdown. |
 | `ResetPCM` | `FreshFrame` | After reset, a new PCM frame contains no byte from the previous session, even with an empty queue. |
 | `CachedMalina` | `NoDeadHit` | A same-ID cache hit cannot return a handle already closed by a native failure. |
@@ -374,6 +367,20 @@ A, replace it with an equal-length prompt B, and cancel after the target
 commits but before the draft write. The next System hit for B restored B's
 target and A's draft. The rule now runs in `IMCSystemPool.cfg` and the
 Apalache proof.
+
+`UsefulEviction` failed in `SharedBudget.cfg` until
+[#1348](https://github.com/ardanlabs/kronk/pull/1348). On Kronk
+[`c8252b093`](https://github.com/ardanlabs/kronk/commit/c8252b093e29e5d3952af1644f4adb42fa5bc857)
+two pools shared 19 GiB. The first pool hit its one-item cap and checked that
+a 14 GiB load fit alongside its active 4 GiB model. The second pool reserved
+6 GiB before the model went idle. The first pool unloaded it anyway, then
+returned `ErrServerBusy`: even an empty local pool had only 13 GiB available.
+In a controlled Go test, moving the second reservation before the budget
+check kept the resident cached. Both orders returned the same error.
+`evictOneIdle` now checks the budget when it finds the first idle entry, so
+the late reservation sends the choice through `selectEvictionVictim` and the
+resident stays cached. The rule runs unchanged in `SharedBudget.cfg` and the
+bounded Apalache check.
 
 Additional historical findings:
 

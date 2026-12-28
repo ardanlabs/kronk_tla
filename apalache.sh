@@ -114,6 +114,9 @@ run pool APoolEngine APoolEngine induction IndInv AcquireReadyStep
 run pool APoolEngine ColdLoadCap 16 --next=ColdLoadStep
 run pool LateJoin LateJoin 33
 run pool ExpiryRace ExpiryRace 24
+# Both pools' environment steps and the four steps of evictOneIdle. Five
+# reach every state; the sixth is the eviction after selectEvictionVictim,
+# which only a selection that ignores the budget can take here.
 run pool SharedBudget SharedBudget 6
 run admission AAdmission Admission induction+rules IndInv NoNewEntryStep,CancellationWinsStep
 run admission AAdmission AAdmission induction+rules IndInv NoNewEntryStep,CancellationWinsStep
