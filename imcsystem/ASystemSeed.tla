@@ -12,6 +12,7 @@ JobShape ==
         /\ Prefix(job.exp, job.tgt) /\ job.exp # job.tgt
     /\ job.kind = "seed" => job.rp = Sys /\ job.exp = 0 /\ ~job.bnd
     /\ job.kind = "rebuild" => job.rp = 0 /\ job.exp = 0 /\ job.bnd
+    /\ job.kind = "slot" => job.rp = 0 /\ job.exp = 0 /\ ~job.bnd /\ ~ram
     /\ job.pc = "queued" =>
         job.pos = 0 /\ job.cidx = 0 /\ ~job.res /\ ~job.deferred
     /\ job.deferred => job.pc = "gen" /\ ~job.held
@@ -41,6 +42,7 @@ Safety ==
     /\ ReservationOwned
     /\ LiveMatchesPlan
     /\ DeferredHasFallback
+    /\ SlotOnlyUntouched
 
 \* Check Init => IndInv, then IndInit /\ Next => IndInv'.  The proof holds
 \* for any number of requests: `left` only bounds the TLC run.
@@ -65,6 +67,7 @@ IndInit ==
     /\ other \in BOOLEAN
     /\ draftKV \in DraftModes
     /\ defer \in DeferModes
+    /\ ram \in RAMModes
     /\ left \in 0..MaxPlans
     /\ Safety
 =============================================================================

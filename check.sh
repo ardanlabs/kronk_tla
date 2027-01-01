@@ -38,6 +38,8 @@ RUNS=(
   "imc MCIMCPublication IMCPublicationLive.cfg"
   "imc RenderIdentity RenderIdentity.cfg"
   "imc DraftSave DraftSave.cfg"
+  "imc SlotOnly SlotOnly.cfg"
+  "imc SlotOnly SlotOnlyKeep.cfg"
   "imcsystem MCIMCSystemPool IMCSystemPool.cfg"
   "imcsystem MCIMCSystemPool IMCSystemPoolLive.cfg"
   "imcsystem SystemSeed SystemSeed.cfg"

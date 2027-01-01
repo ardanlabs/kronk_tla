@@ -124,6 +124,7 @@ run lifecycle ALifecycle Lifecycle induction+rules
 run imc AIMCPublication AIMCPublication induction IndInit
 run imc RenderIdentity RenderIdentity 9
 run imc DraftSave DraftSave 26
+run imc ASlotOnly SlotOnly induction+rules IndInit
 run imcsystem AIMCSystemPool IMCSystemPool induction+rules IndInit ImmutableStep,PinnedUnchangedStep
 run imcsystem ASystemSeed SystemSeed induction+rules IndInit
 run batch ABatchEngine ABatchEngine induction

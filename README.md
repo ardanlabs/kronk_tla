@@ -4,7 +4,7 @@ TLA+ models of the concurrent parts of [Kronk](https://github.com/ardanlabs/kron
 including its audio (Bucky) and image (Malina) SDKs. New TLA+ work for any of
 the three belongs here, not in the Kronk repository.
 
-The 11 subsystem directories contain 26 behavioral models written in
+The 11 subsystem directories contain 27 behavioral models written in
 [TLA+](https://lamport.azurewebsites.net/tla/tla.html). A model lists the
 steps each goroutine can take and the rules that must always hold. The TLC
 checker then tries every order in which those steps can interleave and prints
@@ -121,7 +121,7 @@ which states the rules the models check.
 | `batchseq`  | `sdk/kronk/model`: embedding, rerank and Decision scheduling                  | 20.5.5         |
 | `speech`    | `sdk/kronk/model/speech_engine.go`: submit, claim, stop                       | 20.5.3         |
 | `media`     | `sdk/kronk/model/batchgen_media_prepare.go`: the worker and who frees what; `batchgen_media_transfer.go`: what a tray decodes | 20.5.3, 20.5.4 |
-| `imc`       | `sdk/kronk/model/caching_imc*.go`: session reservation, publication, rollback | 20.6.1         |
+| `imc`       | `sdk/kronk/model/caching_imc*.go`: session reservation, publication, rollback; slot-only reuse (`SlotOnly`) | 20.5.4, 20.6.1 |
 | `imcsystem` | `sdk/kronk/model`: the IMC System prefix pool                                 | 20.6.1         |
 | `bucky`     | `sdk/bucky`: handle lifecycle (`Bucky`) and one stream (`BuckyStream`)        | 20.8.2         |
 | `malina`    | `sdk/malina`: admission, workers, cancellation, `Unload`                      | 20.8.2         |
@@ -337,7 +337,9 @@ run in ordinary CI alongside the reproduced cases.
 | `RenderIdentity` | `PublishedConsistent` | The media worker uses the validated prompt and media even when the clock advances. |
 | `DraftSave` | `SavedPair` | After cancellation and retry, a saved draft, if present, matches the target prefix. |
 | `IMCSystemPool` | `DraftPaired`, `EmptyEntryClean` | Once a System target commits, its build replaces or clears the previous prompt's draft, and an aborted build empties both stores, even after cancellation. |
-| `SystemSeed` | `PinsCounted`, `SystemPure`, `WorkingConsistent`, `DeferredHasFallback` | A request restarted from a System prefix releases its pin once, leaves the prefix unchanged and publishes or clears its own session. |
+| `SystemSeed` | `PinsCounted`, `SystemPure`, `WorkingConsistent`, `DeferredHasFallback`, `SlotOnlyUntouched` | A request restarted from a System prefix releases its pin once, leaves the prefix unchanged and publishes or clears its own session. With `imc-ram-copy: false` no request reserves, builds or publishes anything. |
+| `SlotOnly` | `OwnPrefixOnly`, `ResidentIsNative` | With `imc-ram-copy: false`, a request keeps only a prefix of its own prompt from the slot it is given, and an idle slot holds exactly the history it records, or nothing. |
+| `SlotOnlyKeep` | `IdleHistoryKept` | With `imc-ram-copy: false`, a request is not given a slot that holds another conversation's history while an empty slot is idle. Violated on Kronk `033df590`; not reproduced in Go and not filed. |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
 | `DeadEngine` | `NoDeadHit`, `NoHitAfterError` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation, and a caller that has the evaluation error is not given the same handle again. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). |
 | `DeadSpeech` | `NoDeadHit`, `NoHitAfterFailure` | A same-key acquire cannot return a Kronk handle whose speech engine a native failure has shut down, and once any caller has that failure no acquire returns the handle. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). |
@@ -391,6 +393,24 @@ A, replace it with an equal-length prompt B, and cancel after the target
 commits but before the draft write. The next System hit for B restored B's
 target and A's draft. The rule now runs in `IMCSystemPool.cfg` and the
 Apalache proof.
+
+`SlotOnly` covers slot-only reuse (`imc-ram-copy: false`), added in Kronk
+`96f1f599`: no session pool, no System entries, and a resident sequence as
+the only reusable state. `SystemSeed` follows one such request on one slot
+with a drafter; `SlotOnly` has two slots and two concurrent requests and
+adds `selectIdleSlot`. `OwnPrefixOnly` and `ResidentIsNative` hold and are
+proved by induction (`ASlotOnly`). A slot-only start on a slot without a
+record does not clear the native sequence, so it relies on
+`ResidentIsNative`.
+
+`IdleHistoryKept` fails in `SlotOnlyKeep.cfg` when the model can rewind
+(full attention, no drafter). Conversation A finishes on slot 1 and its
+history stays there. The first request of conversation B shares at least
+its first tokens with A, so `selectIdleSlot` counts slot 1 as reusable and
+prefers it to the empty slot 2. B keeps the shared prefix and A's history is
+removed; with no RAM copy A's next turn has nothing to resume. With
+`RewindModes = {FALSE}` the rule holds. This is a model result on Kronk
+`033df590`: no Go test has reproduced it and it is not filed.
 
 `UsefulEviction` failed in `SharedBudget.cfg` until
 [#1348](https://github.com/ardanlabs/kronk/pull/1348). On Kronk

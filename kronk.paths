@@ -139,6 +139,9 @@ imc sdk/kronk/model/batchgen_slot_start.go
 imc sdk/kronk/model/batchgen_decode.go
 imc sdk/kronk/model/imc_defer.go
 imc sdk/kronk/model/imc_eager.go
+imc sdk/kronk/model/batchgen_schedule.go
+imc sdk/kronk/model/model.go
+imc sdk/kronk/model/caching_imc_system.go
 
 imcsystem go.mod
 imcsystem sdk/kronk/internal/drain
