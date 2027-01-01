@@ -102,7 +102,7 @@ CONSTANTS
     \* @type: Bool;
     SlotErrors,     \* TRUE: a slot can fail on its own (start, prepare, staging, sampling, MTP)
     \* @type: Bool;
-    DecodeCanFail,  \* TRUE: the shared llama decode can fail
+    DecodeCanFail,  \* TRUE: the shared decode (processTargetBatch) can fail
     \* @type: Set(Str);
     EmptyPrompts,   \* text jobs whose complete render tokenizes to zero tokens
     \* @type: Set(Str);
@@ -400,7 +400,10 @@ Start(j) ==
 \* tokenization reserves no session (processIMCTokenPlan). prepareTextBudget
 \* returns ErrInvalidRequest before chatChannels or submit; the caller's
 \* defer ends the active operation. For accepted jobs model a reservation
-\* throughout; without one, the same release calls are no-ops.
+\* throughout; without one, the same release calls are no-ops. That covers
+\* the slot-only plan of a model without IMC RAM copies (IMCRAMCopy false:
+\* no session, imcSessionID -1), which reuses only the slot's resident
+\* sequence.
 PrepareTextBudget(j) ==
     /\ jpc[j] = "prepare"
     /\ IF j \in EmptyPrompts
@@ -700,7 +703,10 @@ SendDelta(j) ==
 \* stop-gate pieces and then reach max_tokens, and MTP sends every accepted
 \* token of a verified prefix.  So a response may leave the slot in todo,
 \* and the finish that follows can find job.pending non-empty.  A send to a
-\* cancelled job fails and finishes the slot.
+\* cancelled job fails and finishes the slot.  So does a sampling error:
+\* sampleSlotToken calls finishSlot when the grammar sampler or the top-k
+\* prefilter (topKPrefilter.sample) returns one, and its callers stop at the
+\* inactive slot (SlotErrors).
 CommitBatch(s) ==
     LET j == sjob[s]
     IN  /\ epc = "commit"

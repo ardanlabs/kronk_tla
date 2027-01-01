@@ -8,9 +8,10 @@
 (* addOwnedEntry, render, process), batchgen_prefill_media.go              *)
 (* (planMediaSlot, stageMediaSlot, processIsolatedMediaSlot,               *)
 (* processIsolatedMediaChunk), batchgen_decode.go (decodeMediaEmbeddings,  *)
-(* processPrefillBatch, stageMRoPEText), caching_imc_media.go              *)
-(* (advanceIMCMediaChunk), batchgen_imc_prepare.go (decodeIMCExtendedText, *)
-(* the error path of advanceIMCMediaPreparation) and the order of          *)
+(* processPrefillBatch, processTargetBatch, stageMRoPEText),               *)
+(* caching_imc_media.go (advanceIMCMediaChunk), batchgen_imc_prepare.go    *)
+(* (decodeTokensIntoCache, decodeIMCText, the error path of                *)
+(* advanceIMCMediaPreparation) and the order of                            *)
 (* processBatch in batchgen_engine.go (beginBatch, admitBatch,             *)
 (* stageGeneration, stageTextPrefill, stageMediaPrefill, decodeBatch,      *)
 (* commitBatch, then the isolated media slot).                             *)
@@ -48,10 +49,17 @@
 (*                                                                         *)
 (* Assumption, as a constant: TransferCopies.  TRUE says                   *)
 (* mtmd_batch_transfer_output copies the rows into the destination batch   *)
-(* (the b13557 libmtmd does: llama_batch_ext_add_embd_tensor allocates a   *)
-(* buffer in the batch and copies the rows).  With FALSE the destination   *)
+(* (the b13753 libmtmd does: llama_batch_ext_add_embd_tensor allocates a   *)
+(* buffer in the batch and copies the rows; the b13875 sources Kronk       *)
+(* 033df590 pins were not read).  With FALSE the destination               *)
 (* would borrow projector memory and NoDanglingRows fails on the shared    *)
 (* tray, which closes the projection before it decodes.                    *)
+(*                                                                         *)
+(* Every tray goes through render and llama.Process (processTargetBatch).  *)
+(* That includes the text of a text-only IMC preparation                   *)
+(* (decodeTokensIntoCache), which stages on e.mropeBatch like the text     *)
+(* chunk of a media preparation: a Prep slot of shape "tt" is such a       *)
+(* prompt, decoded in two chunks.                                          *)
 (*                                                                         *)
 (* Left out on purpose: token values and embedding contents; M-RoPE        *)
 (* position planes (one position per row; MTMD and the host path agree on  *)
@@ -64,9 +72,14 @@
 (* tray, so there is one of them; which media slot the cursor picks (any); *)
 (* why a chunk that fits is isolated (input mixing, the prefill limit:     *)
 (* any fitting chunk may be either); rows of a slot finished during        *)
-(* assembly (batchReleased); output-free text that decodeTextBatch sends   *)
-(* from the entries without rendering (the rows are the same); decodes     *)
-(* still in flight (waitForPendingDecode); the media worker and shutdown   *)
+(* assembly (batchReleased); decodes still in flight: processTargetBatch   *)
+(* may leave an output-free text tray, or a text-only IMC chunk, to        *)
+(* complete at the next state boundary (waitForPendingDecode), and the     *)
+(* next render clears the native batch meanwhile.  The model takes         *)
+(* llama.Process to have read the batch when it returns (b13753 copies     *)
+(* the inputs before it computes the graph); a tray with embedding rows    *)
+(* or a logits request is never deferred.  Also left out: the media        *)
+(* worker and shutdown                                                     *)
 (* (MediaPrepare); the IMC prefix cursor, which can skip a cached chunk;   *)
 (* generation after the prompt (a request ends when its prompt is          *)
 (* decoded).                                                               *)
@@ -84,7 +97,7 @@ CONSTANTS
     \* @type: Set(Str);
     Media,             \* slots whose prompt has an image, prefilled by the engine
     \* @type: Set(Str);
-    Prep,              \* slots whose media prompt IMC preparation decodes
+    Prep,              \* slots whose prompt IMC preparation decodes
     \* @type: Str;
     NoSlot,
     \* @type: Int;
@@ -96,7 +109,8 @@ CONSTANTS
     \* @type: Set(Int);
     ImageRows,         \* rows an image chunk may have
     \* @type: Set(Str);
-    Shapes,            \* "i" image; "ti" text, image; "it" image, text
+    Shapes,            \* "i" image; "ti" text, image; "it" image, text;
+                       \* "tt" two text chunks, no image (Prep only)
     \* @type: Set(Bool);
     Direct,            \* encodedMedia.direct: no draft and mtmd.HasBatchTransfer
     \* @type: Bool;
@@ -123,7 +137,7 @@ ASSUME /\ Text \cap Media = {} /\ Text \cap Prep = {} /\ Media \cap Prep = {}
        /\ Cardinality(Text) <= 1 /\ NoSlot \notin Slots
        /\ Capacity > 0 /\ TextRows > 0 /\ TextChunk > 0
        /\ \A n \in ImageRows : n > 0
-       /\ Shapes \subseteq {"i", "ti", "it"}
+       /\ Shapes \subseteq {"i", "ti", "it", "tt"}
 
 VARIABLES
     \* @type: Str;
@@ -281,7 +295,8 @@ NumChunks(s) == IF shape[s] = "i" THEN 1 ELSE 2
 IsImage(s, c) == shape[s] = "i" \/ (shape[s] = "ti" /\ c = 2) \/ (shape[s] = "it" /\ c = 1)
 ChunkRows(s, c) == IF IsImage(s, c) THEN size[s] ELSE 1
 Total(s) == IF s \in Text THEN TextRows
-            ELSE IF shape[s] = "i" THEN size[s] ELSE size[s] + 1
+            ELSE IF shape[s] = "i" THEN size[s]
+            ELSE IF shape[s] = "tt" THEN 2 ELSE size[s] + 1
 
 \* finishSlot: freeSlotResources frees the input chunks.
 \* @type: ($req, Str) => $req;
@@ -342,6 +357,8 @@ Init ==
                   chunk |-> 1, past |-> 0,
                   chunks |-> IF s \in Text THEN "none" ELSE "alive"]]
     /\ shape \in [Imaged -> Shapes]
+    \* A media request has an image; only IMC preparation replays plain text.
+    /\ \A m \in Media : shape[m] # "tt"
     /\ size \in [Imaged -> ImageRows]
     /\ xfer \in Direct
     /\ tray = EmptyBatch /\ iso = EmptyBatch
@@ -376,9 +393,11 @@ Assemble ==
     /\ UNCHANGED <<shape, size, xfer, iso, media, run, pend, last, kv, torn, cancelled>>
 
 \* admitBatch: advanceIMCPreparation runs while the tray is empty, one
-\* chunk of one preparing slot. A text chunk is decodeIMCExtendedText:
-\* stageMRoPEText clears e.mropeBatch, adds the rows and processes it. An
-\* image chunk is advanceIMCMediaChunk up to the decode loop.
+\* chunk of one preparing slot. A text chunk is decodeIMCText, for a media
+\* preparation (advanceIMCMediaChunk) and for a text-only one
+\* (decodeTokensIntoCache) alike: stageMRoPEText clears e.mropeBatch, adds
+\* the rows and processTargetBatch renders and processes it. An image
+\* chunk is advanceIMCMediaChunk up to the decode loop.
 Admit ==
     /\ pc = "admit"
     /\ \E p \in Prep :

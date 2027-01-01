@@ -367,11 +367,17 @@ failed reset had shut down. That case was modeled only; no Go test or
 native failure reproduced it. Both rules hold on `2f07da19` and run in
 `DeadSpeech.cfg` and the Apalache proof (`ADeadSpeech`).
 
-`MediaTransfer` has no counterexample on Kronk `b18818d2`. It assumes that
+`MediaTransfer` has no counterexample on Kronk `033df590`. It assumes that
 `mtmd_batch_transfer_output` copies rows into the destination batch
 (`TransferCopies`). The shared tray frees the projection before it decodes,
 so with a library that borrowed instead, `NoDanglingRows` fails. Check the
-assumption again when the llama.cpp build in `sdk/tools/libs` changes.
+assumption again when the llama.cpp build in `sdk/tools/libs` changes. It
+was last read in the b13875 sources, the build Kronk `033df590` pins: the
+transfer copies the rows, and the source can be freed when it returns. Since
+`033df590` the text of a text-only IMC preparation is staged on the isolated
+batch as well, so `MediaTransferPrep.cfg` also prepares a prompt of two text
+chunks. Without the clear in `stageMRoPEText`, `DecodedIsStaged` fails on it
+in 7 states.
 
 `DraftSave` covers a working session. Its draft snapshot completes independently
 of request cancellation once the target commits. The System pool keeps separate
