@@ -468,8 +468,10 @@ Additional historical findings:
 | A recovered panic in Bucky `NewStream` leaves the handle one place short               | `bucky`: `PermitsMatchHolders`, `CounterMatchesCounted`, `QuiescentClean` | Open [#1368](https://github.com/ardanlabs/kronk/issues/1368) |
 | A failed eviction leaves a closed Malina handle in the pool's cache                    | `malina`: `FailedUnloadKeepsHandleOpen`              | By design |
 | Failed eviction can restore a handle that rejects new requests                        | `lifecycle`: `CacheHoldsUsable`                      | By design |
-| A stream closes without a terminal event on stop                                       | `batch`: `TerminalBeforeCloseOnStop`                 | Not filed: only direct callers of the internal `sdk/kronk/model` package reach it |
-| A Malina run cancelled at its start can skip its cancel reset                          | `malina`: `DirtyNeverReused`                         | Not filed: no effect on the next generation |
+| A stream closes without a terminal event on stop (direct `sdk/kronk/model` callers only) | `batch`: `TerminalBeforeCloseOnStop`                 | Open [#1372](https://github.com/ardanlabs/kronk/issues/1372) |
+| A Malina run cancelled at its start can skip its cancel reset (no effect seen)         | `malina`: `DirtyNeverReused`                         | Open [#1373](https://github.com/ardanlabs/kronk/issues/1373) |
+| A failed decode ends chat requests that had no rows in it (may be intended)            | `batch`: `DecodeFailureSparesOthers`                 | Open [#1374](https://github.com/ardanlabs/kronk/issues/1374) |
+| The batch of a cancelled embedding request still runs while no stream is counted       | `batchseq`: `ActiveCoversNativeWork`                 | Open [#1375](https://github.com/ardanlabs/kronk/issues/1375) |
 
 The five Bucky rows were reproduced on Kronk v1.33.5 with the public SDK and
 `ggml-tiny.bin`, and `sdk/bucky` is the same on `033df590`. The stream closed
@@ -478,6 +480,13 @@ without a terminal response in 4 of 4 runs of a program that called
 with a finish reason. After a Malina reset was left out, the next
 `flux2-klein-9b` generation was identical to a fresh baseline in 40 of 40
 images.
+
+With a decode made to fail by a test hook, both chat requests on a two-slot
+model returned the error in 12 of 12 runs on v1.33.5 and `033df590`, the one
+with no rows in the batch included; both completed when sent again. After a
+cancelled embedding request returned, exactly one more batch of its inputs was
+evaluated in 160 of 160 trials, and the next request waited up to 82 ms with
+the default settings and up to 786 ms with 8 inputs per batch.
 
 ## Adding a spec
 
