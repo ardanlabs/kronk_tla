@@ -308,6 +308,7 @@ Reproduced against Kronk and filed:
 | The pool kept returning a handle whose embedding, rerank or Decision engine had ended | `batchseq`: `NoDeadHit` | Fixed [#1346](https://github.com/ardanlabs/kronk/issues/1346) |
 | A cap hit unloaded an idle model that could not make room under a shared memory budget | `pool`: `UsefulEviction` | Fixed [#1347](https://github.com/ardanlabs/kronk/issues/1347) |
 | An acquire that replaced a failed model failed while earlier requests were still returning | `batchseq`: `RetireFailsOnlyOnUnloadError` | Fixed [#1349](https://github.com/ardanlabs/kronk/issues/1349) |
+| With `imc-ram-copy: false`, a new conversation took the slot holding another conversation while a slot was empty | `imc`: `IdleHistoryKept` | Open [#1366](https://github.com/ardanlabs/kronk/issues/1366) |
 
 `Unload` closes admission before waiting for callers it has already counted.
 Those callers can finish while the handle drains. A timeout during this wait
@@ -340,7 +341,7 @@ run in ordinary CI alongside the reproduced cases.
 | `IMCSystemPool` | `DraftPaired`, `EmptyEntryClean` | Once a System target commits, its build replaces or clears the previous prompt's draft, and an aborted build empties both stores, even after cancellation. |
 | `SystemSeed` | `PinsCounted`, `SystemPure`, `WorkingConsistent`, `DeferredHasFallback`, `SlotOnlyUntouched` | A request restarted from a System prefix releases its pin once, leaves the prefix unchanged and publishes or clears its own session. With `imc-ram-copy: false` no request reserves, builds or publishes anything. |
 | `SlotOnly` | `OwnPrefixOnly`, `ResidentIsNative` | With `imc-ram-copy: false`, a request keeps only a prefix of its own prompt from the slot it is given, and an idle slot holds exactly the history it records, or nothing. |
-| `SlotOnlyKeep` | `IdleHistoryKept` | With `imc-ram-copy: false`, a request is not given a slot that holds another conversation's history while an empty slot is idle. Violated on Kronk `033df590`; not reproduced in Go and not filed. |
+| `SlotOnlyKeep` | `IdleHistoryKept` | With `imc-ram-copy: false`, a request is not given a slot that holds another conversation's history while an empty slot is idle. Violated on Kronk `033df590`: [#1366](https://github.com/ardanlabs/kronk/issues/1366). |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
 | `DeadEngine` | `NoDeadHit`, `NoHitAfterError`, `RetireFailsOnlyOnUnloadError`, `WaitCanWake`; `DeadEngineLive`: `AcquireReturns` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation, and a caller that has the evaluation error is not given the same handle again. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). The acquire that retires such a handle waits for its calls to return and fails only if the unload fails; it returns without its 60 s limit. Fixed in [#1358](https://github.com/ardanlabs/kronk/pull/1358). |
 | `DeadSpeech` | `NoDeadHit`, `NoHitAfterFailure`, `RetireFailsOnlyOnUnloadError`, `WaitCanWake`; `DeadSpeechLive`: `AcquireReturns` | A same-key acquire cannot return a Kronk handle whose speech engine a native failure has shut down, and once any caller has that failure no acquire returns the handle. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). The retiring acquire follows the same rules as in `DeadEngine`. |
@@ -434,8 +435,13 @@ history stays there. The first request of conversation B shares at least
 its first tokens with A, so `selectIdleSlot` counts slot 1 as reusable and
 prefers it to the empty slot 2. B keeps the shared prefix and A's history is
 removed; with no RAM copy A's next turn has nothing to resume. With
-`RewindModes = {FALSE}` the rule holds. This is a model result on Kronk
-`033df590`: no Go test has reproduced it and it is not filed.
+`RewindModes = {FALSE}` the rule holds. On Kronk `033df590` with
+Qwen3-0.6B, two slots and two conversations taking turns, all eight turns
+ran on slot 0 and each reused 34 tokens: 120,437 prompt tokens were
+processed over four turns each, against 48,273 when the two first turns
+were sent together and 48,242 with the RAM copy on
+([#1366](https://github.com/ardanlabs/kronk/issues/1366)). The rule stays
+in the ordinary suite, so `check.sh` fails on it until Kronk changes.
 
 `UsefulEviction` failed in `SharedBudget.cfg` until
 [#1348](https://github.com/ardanlabs/kronk/pull/1348). On Kronk
