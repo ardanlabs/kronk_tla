@@ -459,13 +459,25 @@ bounded Apalache check.
 
 Additional historical findings:
 
-| Finding                                                                                | Rule                                                 |
-| -------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| A Bucky stream `Reset` can leave audio fed before it in the session after it           | `bucky`: `ResetIsolatesAudio`                        |
-| A failed eviction leaves a closed Malina handle in the pool's cache                    | `malina`: `FailedUnloadKeepsHandleOpen`              |
-| Failed eviction can restore a handle that rejects new requests                        | `lifecycle`: `CacheHoldsUsable`                      |
-| A stream closes without a terminal event on stop (direct `model.Model` callers only)   | `batch`: `TerminalBeforeCloseOnStop`                 |
-| Bucky `Reset` returns nil after a failed flush; a `Feed` that overlaps `Close` is lost | `bucky`: `ResetNilMeansApplied`, `NoAudioLeftBehind` |
+| Finding                                                                                | Rule                                                 | Status |
+| -------------------------------------------------------------------------------------- | ---------------------------------------------------- | ------ |
+| A Bucky stream `Reset` can leave audio fed before it in the session after it           | `bucky`: `ResetIsolatesAudio`                        | Open [#1369](https://github.com/ardanlabs/kronk/issues/1369) |
+| Bucky `Reset` returns nil after a failed flush                                         | `bucky`: `ResetNilMeansApplied`                      | Open [#1370](https://github.com/ardanlabs/kronk/issues/1370) |
+| A Bucky `Feed` that overlaps `Close` returns nil for audio in no event                 | `bucky`: `NoAudioLeftBehind`                         | Open [#1371](https://github.com/ardanlabs/kronk/issues/1371) |
+| A Bucky request that arrives while `Unload` waits returns only when `Unload` does      | `bucky`: `CancelledEntryEnds`                        | Open [#1367](https://github.com/ardanlabs/kronk/issues/1367) |
+| A recovered panic in Bucky `NewStream` leaves the handle one place short               | `bucky`: `PermitsMatchHolders`, `CounterMatchesCounted`, `QuiescentClean` | Open [#1368](https://github.com/ardanlabs/kronk/issues/1368) |
+| A failed eviction leaves a closed Malina handle in the pool's cache                    | `malina`: `FailedUnloadKeepsHandleOpen`              | By design |
+| Failed eviction can restore a handle that rejects new requests                        | `lifecycle`: `CacheHoldsUsable`                      | By design |
+| A stream closes without a terminal event on stop                                       | `batch`: `TerminalBeforeCloseOnStop`                 | Not filed: only direct callers of the internal `sdk/kronk/model` package reach it |
+| A Malina run cancelled at its start can skip its cancel reset                          | `malina`: `DirtyNeverReused`                         | Not filed: no effect on the next generation |
+
+The five Bucky rows were reproduced on Kronk v1.33.5 with the public SDK and
+`ggml-tiny.bin`, and `sdk/bucky` is the same on `033df590`. The stream closed
+without a terminal response in 4 of 4 runs of a program that called
+`sdk/kronk/model` directly with a slow reader; through `kronk.Kronk` it ended
+with a finish reason. After a Malina reset was left out, the next
+`flux2-klein-9b` generation was identical to a fresh baseline in 40 of 40
+images.
 
 ## Adding a spec
 
