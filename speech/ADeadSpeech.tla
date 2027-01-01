@@ -13,6 +13,14 @@ Layers ==
     /\ stopErr # "none" => ~accepting
     /\ \A c \in Callers : bad[c] => ~accepting
 
+\* What a flight knows about its ticket.  An open ticket belongs to a key
+\* that is still tracked, and a flight that saw the entry missing holds the
+\* ticket of the eviction that took it.
+Tickets ==
+    \A c \in Callers :
+        /\ tk[c] = "open" => entry # "retired"
+        /\ apc[c] = "act" /\ ~ex[c] /\ tk[c] = "open" => entry = "evicting"
+
 IndInv ==
     /\ Engine0!IndInv
     /\ PoolTypeOK
@@ -22,4 +30,7 @@ IndInv ==
     /\ RetireOnlyAfterCleanup
     /\ NoDeadHit
     /\ NoHitAfterFailure
+    /\ Tickets
+    /\ RetireFailsOnlyOnUnloadError
+    /\ WaitCanWake
 =============================================================================
