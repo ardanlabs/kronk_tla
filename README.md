@@ -4,7 +4,7 @@ TLA+ models of the concurrent parts of [Kronk](https://github.com/ardanlabs/kron
 including its audio (Bucky) and image (Malina) SDKs. New TLA+ work for any of
 the three belongs here, not in the Kronk repository.
 
-The 11 subsystem directories contain 26 behavioral models written in
+The 11 subsystem directories contain 27 behavioral models written in
 [TLA+](https://lamport.azurewebsites.net/tla/tla.html). A model lists the
 steps each goroutine can take and the rules that must always hold. The TLC
 checker then tries every order in which those steps can interleave and prints
@@ -121,7 +121,7 @@ which states the rules the models check.
 | `batchseq`  | `sdk/kronk/model`: embedding, rerank and Decision scheduling                  | 20.5.5         |
 | `speech`    | `sdk/kronk/model/speech_engine.go`: submit, claim, stop                       | 20.5.3         |
 | `media`     | `sdk/kronk/model/batchgen_media_prepare.go`: the worker and who frees what; `batchgen_media_transfer.go`: what a tray decodes | 20.5.3, 20.5.4 |
-| `imc`       | `sdk/kronk/model/caching_imc*.go`: session reservation, publication, rollback | 20.6.1         |
+| `imc`       | `sdk/kronk/model/caching_imc*.go`: session reservation, publication, rollback; slot-only reuse (`SlotOnly`) | 20.5.4, 20.6.1 |
 | `imcsystem` | `sdk/kronk/model`: the IMC System prefix pool                                 | 20.6.1         |
 | `bucky`     | `sdk/bucky`: handle lifecycle (`Bucky`) and one stream (`BuckyStream`)        | 20.8.2         |
 | `malina`    | `sdk/malina`: admission, workers, cancellation, `Unload`                      | 20.8.2         |
@@ -307,6 +307,8 @@ Reproduced against Kronk and filed:
 | Cancelling a System cache replacement paired the new target with the previous prompt's DFlash2 draft | `imcsystem`: `DraftPaired` | Fixed [#1341](https://github.com/ardanlabs/kronk/issues/1341) |
 | The pool kept returning a handle whose embedding, rerank or Decision engine had ended | `batchseq`: `NoDeadHit` | Fixed [#1346](https://github.com/ardanlabs/kronk/issues/1346) |
 | A cap hit unloaded an idle model that could not make room under a shared memory budget | `pool`: `UsefulEviction` | Fixed [#1347](https://github.com/ardanlabs/kronk/issues/1347) |
+| An acquire that replaced a failed model failed while earlier requests were still returning | `batchseq`: `RetireFailsOnlyOnUnloadError` | Fixed [#1349](https://github.com/ardanlabs/kronk/issues/1349) |
+| With `imc-ram-copy: false`, a new conversation took the slot holding another conversation while a slot was empty | `imc`: `IdleHistoryKept` | Open [#1366](https://github.com/ardanlabs/kronk/issues/1366) |
 
 `Unload` closes admission before waiting for callers it has already counted.
 Those callers can finish while the handle drains. A timeout during this wait
@@ -332,15 +334,17 @@ run in ordinary CI alongside the reproduced cases.
 | `SharedBudget` | `UsefulEviction` | At an item-cap hit, an idle model is unloaded only if it was idle while unloading it could make room for the load, even when another pool reserves from the same budget. |
 | `BatchEngineEmpty` | `EmptyRejected`, `JobTerminates` | Reject an empty prompt before submission without needing cancellation or shutdown. |
 | `ResetPCM` | `FreshFrame` | After reset, a new PCM frame contains no byte from the previous session, even with an empty queue. |
-| `CachedMalina` | `NoDeadHit` | A same-ID cache hit cannot return a handle already closed by a native failure. |
+| `CachedMalina` | `NoDeadHit`, `RetireFindsIdle`, `RetireWaitsForCalls`; `CachedMalinaLive`: `FlightEnds` | A same-ID cache hit cannot return a handle already closed by a native failure. The acquire that replaces the handle waits for the calls still counted on it, does not fail with "model in use", and leaves that wait without the 60 s eviction timer. Fixed in [#1358](https://github.com/ardanlabs/kronk/pull/1358). |
 | `CallbackGate` | `RequestEnds` | A synchronous progress handler unloading a separate idle upscaler cannot block generation forever. |
 | `RenderIdentity` | `PublishedConsistent` | The media worker uses the validated prompt and media even when the clock advances. |
 | `DraftSave` | `SavedPair` | After cancellation and retry, a saved draft, if present, matches the target prefix. |
 | `IMCSystemPool` | `DraftPaired`, `EmptyEntryClean` | Once a System target commits, its build replaces or clears the previous prompt's draft, and an aborted build empties both stores, even after cancellation. |
-| `SystemSeed` | `PinsCounted`, `SystemPure`, `WorkingConsistent`, `DeferredHasFallback` | A request restarted from a System prefix releases its pin once, leaves the prefix unchanged and publishes or clears its own session. |
+| `SystemSeed` | `PinsCounted`, `SystemPure`, `WorkingConsistent`, `DeferredHasFallback`, `SlotOnlyUntouched` | A request restarted from a System prefix releases its pin once, leaves the prefix unchanged and publishes or clears its own session. With `imc-ram-copy: false` no request reserves, builds or publishes anything. |
+| `SlotOnly` | `OwnPrefixOnly`, `ResidentIsNative` | With `imc-ram-copy: false`, a request keeps only a prefix of its own prompt from the slot it is given, and an idle slot holds exactly the history it records, or nothing. |
+| `SlotOnlyKeep` | `IdleHistoryKept` | With `imc-ram-copy: false`, a request is not given a slot that holds another conversation's history while an empty slot is idle. Violated on Kronk `033df590`: [#1366](https://github.com/ardanlabs/kronk/issues/1366). |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
-| `DeadEngine` | `NoDeadHit`, `NoHitAfterError` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation, and a caller that has the evaluation error is not given the same handle again. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). |
-| `DeadSpeech` | `NoDeadHit`, `NoHitAfterFailure` | A same-key acquire cannot return a Kronk handle whose speech engine a native failure has shut down, and once any caller has that failure no acquire returns the handle. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). |
+| `DeadEngine` | `NoDeadHit`, `NoHitAfterError`, `RetireFailsOnlyOnUnloadError`, `WaitCanWake`; `DeadEngineLive`: `AcquireReturns` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation, and a caller that has the evaluation error is not given the same handle again. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). The acquire that retires such a handle waits for its calls to return and fails only if the unload fails; it returns without its 60 s limit. Fixed in [#1358](https://github.com/ardanlabs/kronk/pull/1358). |
+| `DeadSpeech` | `NoDeadHit`, `NoHitAfterFailure`, `RetireFailsOnlyOnUnloadError`, `WaitCanWake`; `DeadSpeechLive`: `AcquireReturns` | A same-key acquire cannot return a Kronk handle whose speech engine a native failure has shut down, and once any caller has that failure no acquire returns the handle. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). The retiring acquire follows the same rules as in `DeadEngine`. |
 | `MediaTransfer` | `DecodedIsStaged`, `NoOrderFailure`, `ProjectionReleased` | A tray decodes exactly the rows staged for it, direct media is its last contribution, and each projection is freed while its chunks are alive. |
 
 `DeadEngine` adds the pool and Kronk admission to `BatchSeq`. `NoDeadHit`
@@ -367,11 +371,41 @@ failed reset had shut down. That case was modeled only; no Go test or
 native failure reproduced it. Both rules hold on `2f07da19` and run in
 `DeadSpeech.cfg` and the Apalache proof (`ADeadSpeech`).
 
-`MediaTransfer` has no counterexample on Kronk `b18818d2`. It assumes that
+On `2f07da19` the acquire that retired a closed handle failed while calls
+were still counted on it ([#1349](https://github.com/ardanlabs/kronk/issues/1349)).
+In a Go test with 8 clients and one injected evaluation error, 42 of 200
+repetitions lost further requests in `Acquire`, 381 in total. Since
+[#1358](https://github.com/ardanlabs/kronk/pull/1358) the flight waits: it
+invalidates the handle once no call is active, looks again on a 10 ms tick
+after a refusal, and returns an error only for an unload that failed. Both
+models follow that loop. `RetireFailsOnlyOnUnloadError` fails with the
+earlier step, and `WaitCanWake` and `AcquireReturns` fail without the tick.
+`AcquireReturns` is a liveness rule (`DeadEngineLive.cfg`,
+`DeadSpeechLive.cfg`): every acquire returns without the flight's 60 s
+limit, in runs where outside invalidation stops. The same Go test on
+`033df590` lost no request in `Acquire` in 200 of 200 repetitions.
+
+`CachedMalina` follows the same loop. A native failure closes a Malina
+handle while the failing request is still counted. With the earlier
+`InvalidateSync` step the acquire returned `ErrModelInUse` in 16 states
+(`RetireWaitsForCalls`), the Malina form of #1349. That case was modeled
+only. `CachedMalinaLive.cfg` checks that the wait ends without
+`maxEvictionWait` (`FlightEnds`); with the recheck removed it does not.
+`PoolEngine` and `Lifecycle` follow the loop too. `ClosedEntryIdle` shows
+that a closed generation handle never has a counted request, so they do
+not reach the wait.
+
+`MediaTransfer` has no counterexample on Kronk `033df590`. It assumes that
 `mtmd_batch_transfer_output` copies rows into the destination batch
 (`TransferCopies`). The shared tray frees the projection before it decodes,
 so with a library that borrowed instead, `NoDanglingRows` fails. Check the
-assumption again when the llama.cpp build in `sdk/tools/libs` changes.
+assumption again when the llama.cpp build in `sdk/tools/libs` changes. It
+was last read in the b13875 sources, the build Kronk `033df590` pins: the
+transfer copies the rows, and the source can be freed when it returns. Since
+`033df590` the text of a text-only IMC preparation is staged on the isolated
+batch as well, so `MediaTransferPrep.cfg` also prepares a prompt of two text
+chunks. Without the clear in `stageMRoPEText`, `DecodedIsStaged` fails on it
+in 7 states.
 
 `DraftSave` covers a working session. Its draft snapshot completes independently
 of request cancellation once the target commits. The System pool keeps separate
@@ -385,6 +419,29 @@ A, replace it with an equal-length prompt B, and cancel after the target
 commits but before the draft write. The next System hit for B restored B's
 target and A's draft. The rule now runs in `IMCSystemPool.cfg` and the
 Apalache proof.
+
+`SlotOnly` covers slot-only reuse (`imc-ram-copy: false`), added in Kronk
+`96f1f599`: no session pool, no System entries, and a resident sequence as
+the only reusable state. `SystemSeed` follows one such request on one slot
+with a drafter; `SlotOnly` has two slots and two concurrent requests and
+adds `selectIdleSlot`. `OwnPrefixOnly` and `ResidentIsNative` hold and are
+proved by induction (`ASlotOnly`). A slot-only start on a slot without a
+record does not clear the native sequence, so it relies on
+`ResidentIsNative`.
+
+`IdleHistoryKept` fails in `SlotOnlyKeep.cfg` when the model can rewind
+(full attention, no drafter). Conversation A finishes on slot 1 and its
+history stays there. The first request of conversation B shares at least
+its first tokens with A, so `selectIdleSlot` counts slot 1 as reusable and
+prefers it to the empty slot 2. B keeps the shared prefix and A's history is
+removed; with no RAM copy A's next turn has nothing to resume. With
+`RewindModes = {FALSE}` the rule holds. On Kronk `033df590` with
+Qwen3-0.6B, two slots and two conversations taking turns, all eight turns
+ran on slot 0 and each reused 34 tokens: 120,437 prompt tokens were
+processed over four turns each, against 48,273 when the two first turns
+were sent together and 48,242 with the RAM copy on
+([#1366](https://github.com/ardanlabs/kronk/issues/1366)). The rule stays
+in the ordinary suite, so `check.sh` fails on it until Kronk changes.
 
 `UsefulEviction` failed in `SharedBudget.cfg` until
 [#1348](https://github.com/ardanlabs/kronk/pull/1348). On Kronk

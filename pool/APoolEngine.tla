@@ -41,6 +41,7 @@ IndInv ==
     /\ SlotsAccounted
     /\ LoadingAccounted
     /\ NoUseAfterUnload
+    /\ ClosedEntryIdle
     /\ \A c \in Clients : pc[c] = "have" /\ ~stale[c] =>
          key[c] \notin zombie /\ (key[c] \in cache \/ evState[key[c]] = "queued")
     /\ \A k \in Keys :

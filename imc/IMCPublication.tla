@@ -58,6 +58,11 @@
 (*     as the planner found it, exactly as PrepAbort leaves it; the        *)
 (*     request's later steps touch no session.                             *)
 (*                                                                         *)
+(* The session pool exists only with imc-ram-copy (Config.IMCRAMCopy, the  *)
+(* default).  Without it initGenerationRuntime allocates no session and    *)
+(* processIMCTokenPlan returns a resident-only plan before it takes        *)
+(* cacheMu; SlotOnly.tla and imcsystem/SystemSeed.tla model that mode.     *)
+(*                                                                         *)
 (* Run:  the command is at the top of each .cfg file                       *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets

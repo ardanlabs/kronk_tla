@@ -20,6 +20,11 @@
 (* modelReady before it calls Model.Unload, so the handle state covers the *)
 (* first. The second, an engine that ends after a fatal evaluation, is     *)
 (* left out here; batchseq/DeadEngine has it.                              *)
+(* The shared load retires a closed entry only once its calls have         *)
+(* drained, and retries when the callback refuses it as in use. Its busy   *)
+(* flag only delays that retry by one 10ms recheck; time is not modeled,   *)
+(* so the flag is left out. ClosedEntryIdle shows that neither case arises *)
+(* for the handles modeled here.                                           *)
 (* Left out: caller cancellation, overlapping Shutdown calls, deadline     *)
 (* errors, the 64-attempt bound, GPU placement and LRU order. Use one RAM  *)
 (* budget, no foreign reservations and a snapshot of idle candidates.      *)
@@ -294,16 +299,23 @@ Snapshot(c) ==
     /\ pc' = [pc EXCEPT ![c] = "look"]
     /\ UNCHANGED <<poolVars, active, key, victim, stale, lastErr, retried, leader, shut, spc>>
 
-\* Only the leader retires a closed hit. Use the same InvalidateSync as
-\* for a cap victim (victim[c] still equals key[c]); wait before reserving.
+\* The loop, second half: GetIfPresent, handleReady and, for a closed hit,
+\* ActiveStreams. Only the leader retires a closed hit, and only when it is
+\* idle: Pool.invalidate is the next step (victim[c] still equals key[c]).
+\* While calls are active it waits on the ticket snapshot and the recheck
+\* timer, as a miss waits on the ticket. No ticket ends the loop.
 Look(c) ==
-    /\ pc[c] = "look"
-    /\ IF key[c] \in cache
-       THEN /\ pc' = [pc EXCEPT ![c] = IF key[c] \in zombie THEN "evinv" ELSE "result"]
-            /\ watch' = [watch EXCEPT ![c] = "none"]
-       ELSE /\ pc' = [pc EXCEPT ![c] = IF watch[c] = "none" THEN "reserve" ELSE "prewait"]
-            /\ UNCHANGED watch
-    /\ UNCHANGED <<poolVars, active, key, victim, stale, lastErr, retried, leader, shut, spc>>
+    LET k == key[c]
+    IN  /\ pc[c] = "look"
+        /\ IF k \in cache \ zombie
+           THEN /\ pc' = [pc EXCEPT ![c] = "result"]
+                /\ watch' = [watch EXCEPT ![c] = "none"]
+           ELSE IF k \in cache /\ active[k] = 0
+           THEN /\ pc' = [pc EXCEPT ![c] = "evinv"]
+                /\ watch' = [watch EXCEPT ![c] = "none"]
+           ELSE /\ pc' = [pc EXCEPT ![c] = IF watch[c] = "none" THEN "reserve" ELSE "prewait"]
+                /\ UNCHANGED watch
+        /\ UNCHANGED <<poolVars, active, key, victim, stale, lastErr, retried, leader, shut, spc>>
 
 \* Both t.done and the 10ms ticker recheck loadsCtx before looping.
 Resume(c) ==
@@ -313,10 +325,11 @@ Resume(c) ==
             /\ UNCHANGED lastErr
     /\ UNCHANGED <<poolVars, active, key, victim, stale, retried, leader, shut, spc>>
 
-\* Without a positive TTL, passage of time alone cannot wake this select.
+\* A positive TTL or a closed entry that is still cached arms the 10ms
+\* recheck. Otherwise passage of time alone cannot wake this select.
 Tick(c) ==
     /\ pc[c] = "prewait"
-    /\ IF TTL THEN Resume(c) ELSE UNCHANGED vars
+    /\ IF TTL \/ key[c] \in cache THEN Resume(c) ELSE UNCHANGED vars
 
 PreWait(c) ==
     \/ pc[c] = "prewait" /\ (watch[c] # "open" \/ shut) /\ Resume(c)
@@ -383,9 +396,10 @@ Reserve(c) ==
         /\ UNCHANGED <<cache, live, zombie, tickets, items, rejected, active, evState,
                        evErr, key, stale, retried, leader, shut, spc>>
 
-\* Pool.invalidate, called by InvalidateSync from evictOneIdle: clear the
-\* key's eviction error, remove the entry, and take the ticket of the
-\* eviction this starts or joins.  With no ticket InvalidateSync returns nil.
+\* Pool.invalidate, called by InvalidateSync from evictOneIdle and by the
+\* shared load for its own closed entry: clear the key's eviction error,
+\* remove the entry, and take the ticket of the eviction this starts or
+\* joins.  With no ticket InvalidateSync returns nil and the load's loop ends.
 \* The victim was picked in an earlier step and may have left the cache.
 EvictInvalidate(c) ==
     LET v == victim[c]
@@ -405,18 +419,27 @@ EvictInvalidate(c) ==
 
 \* The select in InvalidateSync: the ticket's done channel or the load
 \* context, which Shutdown cancels.  Go picks either case when both are ready.
+\* The shared load waits the same way for the entry it retires, and then
+\* loops: a release leaves it nothing to find, ErrModelInUse sends it back
+\* to wait for the calls, and only another unload error ends the flight.
+\* It checks loadsCtx again before it loops.
 EvictWait(c) ==
-    /\ pc[c] \in {"evwait", "budgetwait"}
-    /\ victim' = [victim EXCEPT ![c] = key[c]]
-    /\ \/ /\ watch[c] = "released"
-          /\ pc' = [pc EXCEPT ![c] = IF @ = "budgetwait" THEN "budget" ELSE "reserve"]
-          /\ watch' = [watch EXCEPT ![c] = "none"]
-          /\ UNCHANGED <<pending, lastErr>>
-       \/ watch[c] = "busy" /\ ReserveFailed(c, "busy")
-       \/ watch[c] = "failed" /\ ReserveFailed(c, "evict")
-       \/ shut /\ ReserveFailed(c, "closed")
-    /\ UNCHANGED <<cache, live, zombie, tickets, reserved, loading, items, rejected, active,
-                   evState, evErr, key, stale, retried, leader, shut, spc>>
+    LET retire == pc[c] = "evwait" /\ victim[c] = key[c]
+    IN  /\ pc[c] \in {"evwait", "budgetwait"}
+        /\ victim' = [victim EXCEPT ![c] = key[c]]
+        /\ \/ /\ ~retire /\ watch[c] = "released"
+              /\ pc' = [pc EXCEPT ![c] = IF @ = "budgetwait" THEN "budget" ELSE "reserve"]
+              /\ watch' = [watch EXCEPT ![c] = "none"]
+              /\ UNCHANGED <<pending, lastErr>>
+           \/ /\ retire /\ watch[c] \in {"released", "busy"} /\ ~shut
+              /\ pc' = [pc EXCEPT ![c] = "snap"]
+              /\ watch' = [watch EXCEPT ![c] = "none"]
+              /\ UNCHANGED <<pending, lastErr>>
+           \/ ~retire /\ watch[c] = "busy" /\ ReserveFailed(c, "busy")
+           \/ watch[c] = "failed" /\ ReserveFailed(c, "evict")
+           \/ shut /\ ReserveFailed(c, "closed")
+        /\ UNCHANGED <<cache, live, zombie, tickets, reserved, loading, items, rejected, active,
+                       evState, evErr, key, stale, retried, leader, shut, spc>>
 
 \* On failure the loading record, reservation and slot go together under
 \* ticketsMu, just as they did when the reservation was recorded.
@@ -687,6 +710,14 @@ LoadingAccounted ==
 
 \* Raw cache visibility, including GetExisting, not the Acquire contract.
 NoZombieInCache == cache \cap zombie = {}
+
+\* A closed Kronk handle has no calls: acquireAdmission refuses once the
+\* handle leaves modelReady, and UnloadIfIdle closes it only when idle. So
+\* the shared load never has calls to wait for here, and the entry it
+\* retires is never refused as in use. The handle whose engine ended under
+\* its callers is in batchseq/DeadEngine and speech/DeadSpeech.
+\* https://github.com/ardanlabs/kronk/issues/1349
+ClosedEntryIdle == \A k \in zombie : active[k] = 0
 
 \* Neither the leader nor the caller can take a closed cache hit. Shutdown
 \* bars new publication and final delivery, not restoration for cleanup.

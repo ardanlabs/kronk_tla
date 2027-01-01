@@ -31,6 +31,13 @@
 (* recovery points; a resident that shares only part of the System        *)
 (* prefix.  ASystemSeed.tla proves the rules by induction, for any number *)
 (* of requests.                                                            *)
+(*                                                                         *)
+(* Slot-only mode (imc-ram-copy false, Config.IMCRAMCopy) is the same     *)
+(* request without the pool: initGenerationRuntime allocates no session   *)
+(* and no System entry, imcSystemTokens returns nothing, and the planner  *)
+(* returns a "resident-only" plan that reserves nothing.  Only the slot's *)
+(* resident sequence can save work; a miss prefills the whole prompt.     *)
+(* imc/SlotOnly.tla models which slot such a request is given.            *)
 EXTENDS Integers
 
 CONSTANTS
@@ -43,11 +50,14 @@ CONSTANTS
     \* @type: Set(Bool);
     DraftModes,  \* TRUE: a drafter with its own KV and no hidden state (DFlash2)
     \* @type: Set(Bool);
-    DeferModes   \* TRUE: built with the imcdefer tag (imcDeferredTokens > 0)
+    DeferModes,  \* TRUE: built with the imcdefer tag (imcDeferredTokens > 0)
+    \* @type: Set(Bool);
+    RAMModes     \* TRUE: imc-ram-copy (the default); FALSE: slot-only reuse
 
 ASSUME /\ Convs \in Nat \ {0} /\ Turns \in Nat \ {0} /\ MaxPlans \in Nat
        /\ DraftModes \subseteq BOOLEAN /\ DraftModes # {}
        /\ DeferModes \subseteq BOOLEAN /\ DeferModes # {}
+       /\ RAMModes \subseteq BOOLEAN /\ RAMModes # {}
 
 VARIABLES
     \* @type: {tok: Bool, bytes: Int, draft: Int, pins: Int};
@@ -66,10 +76,12 @@ VARIABLES
     draftKV,  \* fixed for a run
     \* @type: Bool;
     defer,    \* fixed for a run
+    \* @type: Bool;
+    ram,      \* cfg.IMCRAMCopy(); fixed for a run
     \* @type: Int;
     left      \* requests still to plan
 
-vars == <<ent, ses, slot, job, other, draftKV, defer, left>>
+vars == <<ent, ses, slot, job, other, draftKV, defer, ram, left>>
 
 Sys == 1
 Span == 2 * Turns
@@ -97,7 +109,8 @@ EmptySlot == [seq |-> 0, dseq |-> 0, res |-> FALSE]
 (* The fields of a job:                                                    *)
 (*   kind      "append": the planner matched the working session; "seed":  *)
 (*             it reset one and pinned the entry; "rebuild": it reset one, *)
-(*             found no entry and set imcSystemBoundaryTokens (bnd)        *)
+(*             found no entry and set imcSystemBoundaryTokens (bnd);       *)
+(*             "slot": a resident-only plan (imcSessionID -1, no session)  *)
 (*   tgt       the stable input (imcNewCachedTokens)                       *)
 (*   rp, exp   imcRestorePosition and imcExpectedTokens                    *)
 (*   cidx, pos, res   imcPreparation.cacheIdx, .position and .resident     *)
@@ -110,7 +123,7 @@ IdleJob ==
 
 PCs == {"idle", "queued", "prep", "committed", "pub", "inv", "gen"}
 
-Kinds == {"none", "append", "seed", "rebuild"}
+Kinds == {"none", "append", "seed", "rebuild", "slot"}
 
 TypeOK ==
     /\ ent \in [tok : BOOLEAN, bytes : 0..MaxCode, draft : 0..MaxCode,
@@ -124,12 +137,13 @@ TypeOK ==
                 held : BOOLEAN, bnd : BOOLEAN, res : BOOLEAN,
                 deferred : BOOLEAN, cancelled : BOOLEAN]
     /\ other \in BOOLEAN /\ draftKV \in BOOLEAN /\ defer \in BOOLEAN
+    /\ ram \in BOOLEAN
     /\ left \in 0..MaxPlans
 
 Init ==
     /\ ent = EmptyEntry /\ ses = EmptySession /\ slot = EmptySlot
     /\ job = IdleJob /\ other = FALSE
-    /\ draftKV \in DraftModes /\ defer \in DeferModes
+    /\ draftKV \in DraftModes /\ defer \in DeferModes /\ ram \in RAMModes
     /\ left = MaxPlans
 
 \* imcFindSystemCache's test.
@@ -164,11 +178,21 @@ Leave(S, sl) ==
 \* wins.  Otherwise imcReserveRebuild resets the session with the request
 \* context, which may refuse (kvState is reset before draftKVState), and
 \* the same cacheMu section pins the entry or notes the boundary.
+\*
+\* Slot-only mode returns before any of that: the stable input becomes the
+\* bound for resident reuse (imcNewCachedTokens), the whole prompt stays
+\* the tail, and the job carries no session.  submitToBatchEngine still
+\* sets imcCacheHit, so continueStartSlot takes the IMC branch.
 Plan(g, ok) ==
     /\ job.pc = "idle" /\ left > 0 /\ g \in Targets
     /\ ~ses.reserved
     /\ left' = left - 1
-    /\ IF Matchable /\ Prefix(ses.meta, g)
+    /\ IF ~ram
+       THEN /\ ok
+            /\ job' = [IdleJob EXCEPT !.pc = "queued", !.kind = "slot",
+                                      !.tgt = g]
+            /\ UNCHANGED <<ent, ses>>
+       ELSE IF Matchable /\ Prefix(ses.meta, g)
        THEN /\ ok /\ ses.meta # g
             /\ ses' = [ses EXCEPT !.reserved = TRUE]
             /\ job' = [IdleJob EXCEPT !.pc = "queued", !.kind = "append",
@@ -190,20 +214,20 @@ Plan(g, ok) ==
                  ses' = [ses EXCEPT !.meta = 0, !.dig = FALSE,
                                     !.bytes = IF keep THEN @ ELSE 0]
             /\ UNCHANGED <<ent, job>>
-    /\ UNCHANGED <<slot, other, draftKV, defer>>
+    /\ UNCHANGED <<slot, other, draftKV, defer, ram>>
 
 \* chatStreaming's cleanup or failJob: the batch loop never ran the request.
 Abandon ==
     /\ job.pc = "queued"
     /\ Leave(ses, slot)
-    /\ UNCHANGED <<other, draftKV, defer, left>>
+    /\ UNCHANGED <<other, draftKV, defer, ram, left>>
 
 \* startSlot fails before continueStartSlot (sequence or sampler setup, the
 \* prompt budget): finishSlot clears the slot and releases both holds.
 StartFail ==
     /\ job.pc = "queued"
     /\ Leave(ses, EmptySlot)
-    /\ UNCHANGED <<other, draftKV, defer, left>>
+    /\ UNCHANGED <<other, draftKV, defer, ram, left>>
 
 \* continueStartSlot.  matchResident: the resident wins when it covers at
 \* least the planned restore position, and a drafter forbids a rewind.
@@ -214,6 +238,12 @@ StartFail ==
 \* is at rp whatever the bytes held.  restoreDraftCheckpoint keeps a pair
 \* that ends at rp and discards any other.  The deferred release drops the
 \* pin on every path.
+\*
+\* A slot-only request has nothing to restore (job.imcSession == nil): it
+\* leaves the switch with the resident's position, or with 0 after a miss.
+\* A resident that lost is cleared; a slot without one is not cleared here
+\* (imcCacheHit skips clearNativeSequence), so the prefill from 0 relies on
+\* every earlier request having left the sequence empty.
 Start(rw, t, d) ==
     LET cand == IF slot.res THEN Common(slot.seq, job.tgt) ELSE 0
         p    == IF cand = 0 \/ cand < job.rp THEN 0
@@ -233,6 +263,10 @@ Start(rw, t, d) ==
                                       !.res = TRUE, !.pinned = FALSE]
                 /\ ent' = Unpinned
                 /\ UNCHANGED ses
+           ELSE IF job.kind = "slot"
+           THEN /\ slot' = base
+                /\ job' = [job EXCEPT !.pc = "prep"]
+                /\ UNCHANGED <<ent, ses>>
            ELSE IF job.kind = "rebuild"
            THEN IF job.cancelled
                 THEN Leave(ses, EmptySlot)
@@ -251,7 +285,7 @@ Start(rw, t, d) ==
                                       !.cidx = job.rp, !.pinned = FALSE]
                 /\ ent' = Unpinned
                 /\ UNCHANGED ses
-        /\ UNCHANGED <<other, draftKV, defer, left>>
+        /\ UNCHANGED <<other, draftKV, defer, ram, left>>
 
 \* DFlash2 SynchronizeTarget: rows extend the drafter's coverage only when
 \* it already reaches the target's position.
@@ -267,6 +301,10 @@ Follow(n) == IF draftKV /\ slot.dseq = slot.seq THEN n ELSE 0
 \* input; then the request commits its metadata (imcCommitSession hides
 \* the digest), or, in an imcdefer build, a resident request whose session
 \* already has a checkpoint releases the reservation and keeps generating.
+\*
+\* For a slot-only request "prep" is the ordinary prefill of the tail
+\* (startSlotText): it commits and publishes nothing and goes on to
+\* generate.
 Chunk(b, dr, ds) ==
     /\ job.pc = "prep" /\ ~job.cancelled
     /\ b \in {"skip", "abort", "ok"}
@@ -285,7 +323,10 @@ Chunk(b, dr, ds) ==
                 /\ UNCHANGED ses
        ELSE /\ slot' = [slot EXCEPT !.seq = job.tgt,
                                     !.dseq = IF dr THEN Follow(job.tgt) ELSE 0]
-            /\ IF defer /\ ~draftKV /\ job.res /\ job.exp > 0
+            /\ IF job.kind = "slot"
+               THEN /\ job' = [job EXCEPT !.pc = "gen", !.pos = job.tgt]
+                    /\ UNCHANGED ses
+               ELSE IF defer /\ ~draftKV /\ job.res /\ job.exp > 0
                THEN /\ ses' = [ses EXCEPT !.reserved = FALSE]
                     /\ job' = [job EXCEPT !.pc = "gen", !.pos = job.tgt,
                                           !.held = FALSE, !.deferred = TRUE]
@@ -293,14 +334,14 @@ Chunk(b, dr, ds) ==
                     /\ job' = [job EXCEPT !.pc = "committed",
                                           !.pos = job.tgt]
             /\ UNCHANGED ent
-    /\ UNCHANGED <<other, draftKV, defer, left>>
+    /\ UNCHANGED <<other, draftKV, defer, ram, left>>
 
 \* advanceIMCPreparation sees the cancelled context, or the decode fails
 \* (clearFailedIMCPreparation); finishSlot.
 PrepEnd ==
     /\ job.pc = "prep"
     /\ Leave(ses, EmptySlot)
-    /\ UNCHANGED <<other, draftKV, defer, left>>
+    /\ UNCHANGED <<other, draftKV, defer, ram, left>>
 
 \* finishStartSlot, the target snapshot with the request context.  "ok"
 \* commits the live sequence.  "zero" is a short extract or a refused
@@ -314,7 +355,7 @@ Snapshot(o) ==
               ELSE IF o = "zero" THEN [ses EXCEPT !.bytes = 0]
               ELSE ses
     /\ job' = [job EXCEPT !.pc = IF o = "ok" THEN "pub" ELSE "inv"]
-    /\ UNCHANGED <<ent, slot, other, draftKV, defer, left>>
+    /\ UNCHANGED <<ent, slot, other, draftKV, defer, ram, left>>
 
 \* finishStartSlot: waitForPendingDecode or imcSnapshotSize fails.  The
 \* committed session is invalidated and the request ends.
@@ -323,7 +364,7 @@ SnapshotEnd ==
     /\ \E keep \in BOOLEAN :
          /\ job.cancelled => keep
          /\ Leave(Invalid(keep), EmptySlot)
-    /\ UNCHANGED <<other, draftKV, defer, left>>
+    /\ UNCHANGED <<other, draftKV, defer, ram, left>>
 
 \* finishStartSlot after the target Commit: snapshotDraftCheckpoint with
 \* context.WithoutCancel stores the drafter's bytes when its coverage ends
@@ -336,7 +377,7 @@ Publish(ds) ==
                            ELSE 0,
                  !.dig = TRUE, !.reserved = FALSE]
     /\ job' = [job EXCEPT !.pc = "gen", !.held = FALSE]
-    /\ UNCHANGED <<ent, slot, other, draftKV, defer, left>>
+    /\ UNCHANGED <<ent, slot, other, draftKV, defer, ram, left>>
 
 \* finishStartSlot after a failed target snapshot.  Generation goes on.
 Invalidate(keep) ==
@@ -344,7 +385,7 @@ Invalidate(keep) ==
     /\ job.cancelled => keep
     /\ ses' = Invalid(keep)
     /\ job' = [job EXCEPT !.pc = "gen", !.cancelled = keep]
-    /\ UNCHANGED <<ent, slot, other, draftKV, defer, left>>
+    /\ UNCHANGED <<ent, slot, other, draftKV, defer, ram, left>>
 
 \* finishSlot.  finishResidentSequence keeps the sequence only for a
 \* delivered, uncancelled request whose drafter kept up.
@@ -356,26 +397,26 @@ Finish(retain) ==
                             dseq |-> IF draftKV THEN job.tgt + 1 ELSE 0,
                             res |-> TRUE]
                       ELSE EmptySlot)
-        /\ UNCHANGED <<other, draftKV, defer, left>>
+        /\ UNCHANGED <<other, draftKV, defer, ram, left>>
 
 \* The client goes away or the deadline passes.
 Cancel ==
     /\ job.pc # "idle" /\ ~job.cancelled
     /\ job' = [job EXCEPT !.cancelled = TRUE]
-    /\ UNCHANGED <<ent, ses, slot, other, draftKV, defer, left>>
+    /\ UNCHANGED <<ent, ses, slot, other, draftKV, defer, ram, left>>
 
 \* Another request's planner pins the entry, and that request ends.
 OtherPin ==
     /\ ~other /\ Visible
     /\ ent' = [ent EXCEPT !.pins = @ + 1]
     /\ other' = TRUE
-    /\ UNCHANGED <<ses, slot, job, draftKV, defer, left>>
+    /\ UNCHANGED <<ses, slot, job, draftKV, defer, ram, left>>
 
 OtherUnpin ==
     /\ other
     /\ ent' = [ent EXCEPT !.pins = IF @ > 0 THEN @ - 1 ELSE 0]
     /\ other' = FALSE
-    /\ UNCHANGED <<ses, slot, job, draftKV, defer, left>>
+    /\ UNCHANGED <<ses, slot, job, draftKV, defer, ram, left>>
 
 Next ==
     \/ \E g \in Targets, ok \in BOOLEAN : Plan(g, ok)
@@ -442,4 +483,14 @@ LiveMatchesPlan ==
 DeferredHasFallback ==
     job.deferred => /\ job.exp > 0 /\ ses.dig
                     /\ ses.meta = job.exp /\ ses.bytes = job.exp
+
+\* Manual 5.7, "Slot-only reuse": "Slot-only mode keeps no portable
+\* sessions, separate System entries or rollback points."  With
+\* imc-ram-copy false no request reserves, pins, builds, commits, snapshots
+\* or publishes: there is no session or entry to do it to.
+SlotOnlyUntouched ==
+    ~ram => /\ ent = EmptyEntry /\ ses = EmptySession /\ ~other
+            /\ job.kind \in {"none", "slot"}
+            /\ ~job.held /\ ~job.pinned /\ ~job.bnd /\ ~job.deferred
+            /\ job.pc \notin {"committed", "pub", "inv"}
 =============================================================================

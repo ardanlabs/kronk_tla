@@ -42,8 +42,10 @@
 (*   - LFinish delivers the notification to all waiters. AcquireResult     *)
 (*     reads the current cache entry separately, even for a lone waiter.   *)
 (*   - Cache reads and Ready probes coincide. LoadLook also takes the      *)
-(*     ticket and starts retiring a closed entry in this step. Only this   *)
-(*     flight can replace it. The pool specs split out TTL and late joins. *)
+(*     ticket and starts retiring a closed, idle entry in this step. Only  *)
+(*     this flight can replace it. Its busy flag only delays a retry by    *)
+(*     one recheck tick and is left out. The pool specs split out TTL and  *)
+(*     late joins.                                                         *)
 (*   - EvictIdle: the choice of a victim and Pool.invalidate.  pool        *)
 (*     models them as two steps.                                           *)
 (*   - UnloadIfIdle: check active use and close admission under shutdown.  *)
@@ -156,7 +158,8 @@ VARIABLES
     \* @type: Str -> Str;
     lwatch,     \* lwatch[k]: the poolTicket the load of k waits on.  "none";
                 \* "open": its done channel is open; "released": closed by
-                \* releaseTicket; "failed": closed with an error by
+                \* releaseTicket; "busy" or "failed": closed with
+                \* ErrModelInUse or an unload error by
                 \* restoreAfterFailedEviction
     \* @type: Str -> Int;
     rejected,   \* Pool.rejected: unpublished handle still awaiting cleanup
@@ -238,7 +241,7 @@ TypeOK ==
     /\ rejected \in [Keys -> Handles \cup {NoH}]
     /\ victim \in [Keys -> Keys]
     /\ tries \in [Keys -> 0..MaxAttempts]
-    /\ lwatch \in [Keys -> {"none", "open", "released", "failed"}]
+    /\ lwatch \in [Keys -> {"none", "open", "released", "busy", "failed"}]
     /\ nextH \in 1..(MaxLoads + 1)
     /\ hkey \in [Handles -> Keys \cup {NoKey}]
     /\ hst \in [Handles -> {"none", "live", "marked", "failed", "freed"}]
@@ -341,7 +344,7 @@ Restore(h, err) ==
     /\ cache' = [cache EXCEPT ![hkey[h]] = h]
     /\ evErr' = [evErr EXCEPT ![hkey[h]] = err]
     /\ evc' = [evc EXCEPT ![h] = "none"]
-    /\ IF hkey[h] \in tickets THEN CloseTicket(hkey[h], "failed") ELSE UNCHANGED lwatch
+    /\ IF hkey[h] \in tickets THEN CloseTicket(hkey[h], err) ELSE UNCHANGED lwatch
 
 -----------------------------------------------------------------------------
 (* A client: Acquire, then one request on the handle it got.               *)
@@ -531,11 +534,13 @@ LoadRetry(k) ==
                    shape, mstream, mterm, histVars>>
 
 \* A miss with a ticket waits for the callback. A restored but closed handle
-\* is retired by this key's flight, never by an individual waiter.
+\* is retired by this key's flight, never by an individual waiter, and only
+\* when no request is counted on it (Pool.invalidate). Otherwise the flight
+\* waits on the ticket and the recheck timer until its calls have drained.
 LoadLook(k) ==
     /\ lpc[k] = "look"
     /\ IF Ready(k) THEN LFinish(k, cache[k]) /\ UNCHANGED <<cache, evc, evErr>>
-       ELSE IF cache[k] # NoH
+       ELSE IF cache[k] # NoH /\ Counted(cache[k]) = {}
        THEN /\ Remove(k)
             /\ evErr' = [evErr EXCEPT ![k] = "none"]
             /\ lpc' = [lpc EXCEPT ![k] = "retire"]
@@ -547,23 +552,26 @@ LoadLook(k) ==
     /\ UNCHANGED <<reserved, tickets, items, shut, spc, rejected, nextH, hkey, hst,
                    shape, mstream, mterm, histVars>>
 
-\* A TTL recheck tick can wake this loop even when the ticket is open.
+\* A recheck tick can wake this loop even when the ticket is open: a
+\* positive TTL arms it, and so does a closed entry that is still cached.
 \* The pool's cancellation wins after either wakeup.
 LoadUnloadWait(k) ==
     /\ lpc[k] = "prewait"
     /\ IF shut THEN LFinish(k, NoH)
-       ELSE /\ lwatch[k] # "open" \/ Timeouts
+       ELSE /\ lwatch[k] # "open" \/ Timeouts \/ cache[k] # NoH
             /\ lpc' = [lpc EXCEPT ![k] = "look"]
             /\ lwatch' = [lwatch EXCEPT ![k] = "none"]
             /\ UNCHANGED <<pc, hh, key, cancelled, victim, tries>>
     /\ UNCHANGED <<poolVars, rejected, nextH, handleVars, shape, mstream, mterm, histVars>>
 
-\* InvalidateSync for the closed entry. An unload error ends this flight;
-\* only success allows another reservation, without using a victim attempt.
+\* The flight waits on the ticket of the entry it retires, then loops. A
+\* release leaves LoadLook nothing to find, so it reserves without using a
+\* victim attempt. ErrModelInUse sends the flight back to wait for the
+\* calls. Any other unload error ends it, and so does the pool closing.
 LoadRetire(k) ==
     /\ lpc[k] = "retire"
-    /\ \/ /\ lwatch[k] = "released"
-          /\ lpc' = [lpc EXCEPT ![k] = "reserve"]
+    /\ \/ /\ lwatch[k] \in {"released", "busy"} /\ ~shut
+          /\ lpc' = [lpc EXCEPT ![k] = "look"]
           /\ lwatch' = [lwatch EXCEPT ![k] = "none"]
           /\ UNCHANGED <<pc, hh, key, cancelled, victim, tries>>
        \/ (shut \/ lwatch[k] = "failed") /\ LFinish(k, NoH)
@@ -615,11 +623,12 @@ LoadEvictWait(k) ==
                   /\ lpc' = [lpc EXCEPT ![k] = IF @ = "evwait" THEN "reserve" ELSE "budget"]
                   /\ lwatch' = [lwatch EXCEPT ![k] = "none"]
                   /\ UNCHANGED <<pc, hh, key, cancelled>>
-       \/ lwatch[k] = "failed" /\ LFinish(k, NoH)
+       \/ lwatch[k] \in {"busy", "failed"} /\ LFinish(k, NoH)
        \/ shut /\ LFinish(k, NoH)                \* loadsCtx is cancelled
     /\ UNCHANGED <<poolVars, rejected, nextH, handleVars, shape, mstream, mterm, histVars>>
 
-\* maxEvictionWait: either wait on a ticket runs out after 60 seconds.
+\* maxEvictionWait: either wait on a ticket runs out after 60 seconds. The
+\* flight arms it once for its whole loop, retirement included.
 LoadEvictTimeout(k) ==
     /\ Timeouts
     /\ lpc[k] \in {"prewait", "retire", "evwait", "budgetwait"}
@@ -891,6 +900,15 @@ CacheHoldsUsable == \A k \in Keys : cache[k] # NoH => hst[cache[k]] = "live"
 
 \* Both direct and post-flight hits check readiness and cancellation.
 AcquireChecksReady == ~badHit
+
+\* A closed handle in the cache has no counted request: acquireAdmission
+\* refuses once the handle leaves modelReady, and UnloadIfIdle marks it only
+\* when idle. So the flight never has calls to wait for here, and the entry
+\* it retires is never refused as in use. The handle whose engine ended
+\* under its callers is in batchseq/DeadEngine and speech/DeadSpeech.
+\* https://github.com/ardanlabs/kronk/issues/1349
+ClosedEntryIdle ==
+    \A k \in Keys : cache[k] # NoH /\ hst[cache[k]] # "live" => Counted(cache[k]) = {}
 
 \* Weaker: the cache never returns a handle whose native model is gone.
 CacheHoldsAlive == \A k \in Keys : cache[k] # NoH => Alive(cache[k])
