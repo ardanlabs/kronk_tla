@@ -307,6 +307,7 @@ Reproduced against Kronk and filed:
 | Cancelling a System cache replacement paired the new target with the previous prompt's DFlash2 draft | `imcsystem`: `DraftPaired` | Fixed [#1341](https://github.com/ardanlabs/kronk/issues/1341) |
 | The pool kept returning a handle whose embedding, rerank or Decision engine had ended | `batchseq`: `NoDeadHit` | Fixed [#1346](https://github.com/ardanlabs/kronk/issues/1346) |
 | A cap hit unloaded an idle model that could not make room under a shared memory budget | `pool`: `UsefulEviction` | Fixed [#1347](https://github.com/ardanlabs/kronk/issues/1347) |
+| An acquire that replaced a failed model failed while earlier requests were still returning | `batchseq`: `RetireFailsOnlyOnUnloadError` | Fixed [#1349](https://github.com/ardanlabs/kronk/issues/1349) |
 
 `Unload` closes admission before waiting for callers it has already counted.
 Those callers can finish while the handle drains. A timeout during this wait
@@ -332,7 +333,7 @@ run in ordinary CI alongside the reproduced cases.
 | `SharedBudget` | `UsefulEviction` | At an item-cap hit, an idle model is unloaded only if it was idle while unloading it could make room for the load, even when another pool reserves from the same budget. |
 | `BatchEngineEmpty` | `EmptyRejected`, `JobTerminates` | Reject an empty prompt before submission without needing cancellation or shutdown. |
 | `ResetPCM` | `FreshFrame` | After reset, a new PCM frame contains no byte from the previous session, even with an empty queue. |
-| `CachedMalina` | `NoDeadHit` | A same-ID cache hit cannot return a handle already closed by a native failure. |
+| `CachedMalina` | `NoDeadHit`, `RetireFindsIdle`, `RetireWaitsForCalls`; `CachedMalinaLive`: `FlightEnds` | A same-ID cache hit cannot return a handle already closed by a native failure. The acquire that replaces the handle waits for the calls still counted on it, does not fail with "model in use", and leaves that wait without the 60 s eviction timer. Fixed in [#1358](https://github.com/ardanlabs/kronk/pull/1358). |
 | `CallbackGate` | `RequestEnds` | A synchronous progress handler unloading a separate idle upscaler cannot block generation forever. |
 | `RenderIdentity` | `PublishedConsistent` | The media worker uses the validated prompt and media even when the clock advances. |
 | `DraftSave` | `SavedPair` | After cancellation and retry, a saved draft, if present, matches the target prefix. |
@@ -341,8 +342,8 @@ run in ordinary CI alongside the reproduced cases.
 | `SlotOnly` | `OwnPrefixOnly`, `ResidentIsNative` | With `imc-ram-copy: false`, a request keeps only a prefix of its own prompt from the slot it is given, and an idle slot holds exactly the history it records, or nothing. |
 | `SlotOnlyKeep` | `IdleHistoryKept` | With `imc-ram-copy: false`, a request is not given a slot that holds another conversation's history while an empty slot is idle. Violated on Kronk `033df590`; not reproduced in Go and not filed. |
 | `SpeechOutput` | `NoNextNative` | Cancellation cannot let another job run after a fatal output read failure. |
-| `DeadEngine` | `NoDeadHit`, `NoHitAfterError` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation, and a caller that has the evaluation error is not given the same handle again. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). |
-| `DeadSpeech` | `NoDeadHit`, `NoHitAfterFailure` | A same-key acquire cannot return a Kronk handle whose speech engine a native failure has shut down, and once any caller has that failure no acquire returns the handle. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). |
+| `DeadEngine` | `NoDeadHit`, `NoHitAfterError`, `RetireFailsOnlyOnUnloadError`, `WaitCanWake`; `DeadEngineLive`: `AcquireReturns` | A same-key acquire cannot return a Kronk handle whose embedding, rerank or Decision engine has ended after a fatal evaluation, and a caller that has the evaluation error is not given the same handle again. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). The acquire that retires such a handle waits for its calls to return and fails only if the unload fails; it returns without its 60 s limit. Fixed in [#1358](https://github.com/ardanlabs/kronk/pull/1358). |
+| `DeadSpeech` | `NoDeadHit`, `NoHitAfterFailure`, `RetireFailsOnlyOnUnloadError`, `WaitCanWake`; `DeadSpeechLive`: `AcquireReturns` | A same-key acquire cannot return a Kronk handle whose speech engine a native failure has shut down, and once any caller has that failure no acquire returns the handle. Fixed in [#1348](https://github.com/ardanlabs/kronk/pull/1348). The retiring acquire follows the same rules as in `DeadEngine`. |
 | `MediaTransfer` | `DecodedIsStaged`, `NoOrderFailure`, `ProjectionReleased` | A tray decodes exactly the rows staged for it, direct media is its last contribution, and each projection is freed while its chunks are alive. |
 
 `DeadEngine` adds the pool and Kronk admission to `BatchSeq`. `NoDeadHit`
@@ -368,6 +369,30 @@ states, so the pool returned a speech handle whose engine a fatal step or a
 failed reset had shut down. That case was modeled only; no Go test or
 native failure reproduced it. Both rules hold on `2f07da19` and run in
 `DeadSpeech.cfg` and the Apalache proof (`ADeadSpeech`).
+
+On `2f07da19` the acquire that retired a closed handle failed while calls
+were still counted on it ([#1349](https://github.com/ardanlabs/kronk/issues/1349)).
+In a Go test with 8 clients and one injected evaluation error, 42 of 200
+repetitions lost further requests in `Acquire`, 381 in total. Since
+[#1358](https://github.com/ardanlabs/kronk/pull/1358) the flight waits: it
+invalidates the handle once no call is active, looks again on a 10 ms tick
+after a refusal, and returns an error only for an unload that failed. Both
+models follow that loop. `RetireFailsOnlyOnUnloadError` fails with the
+earlier step, and `WaitCanWake` and `AcquireReturns` fail without the tick.
+`AcquireReturns` is a liveness rule (`DeadEngineLive.cfg`,
+`DeadSpeechLive.cfg`): every acquire returns without the flight's 60 s
+limit, in runs where outside invalidation stops. The same Go test on
+`033df590` lost no request in `Acquire` in 200 of 200 repetitions.
+
+`CachedMalina` follows the same loop. A native failure closes a Malina
+handle while the failing request is still counted. With the earlier
+`InvalidateSync` step the acquire returned `ErrModelInUse` in 16 states
+(`RetireWaitsForCalls`), the Malina form of #1349. That case was modeled
+only. `CachedMalinaLive.cfg` checks that the wait ends without
+`maxEvictionWait` (`FlightEnds`); with the recheck removed it does not.
+`PoolEngine` and `Lifecycle` follow the loop too. `ClosedEntryIdle` shows
+that a closed generation handle never has a counted request, so they do
+not reach the wait.
 
 `MediaTransfer` has no counterexample on Kronk `033df590`. It assumes that
 `mtmd_batch_transfer_output` copies rows into the destination batch

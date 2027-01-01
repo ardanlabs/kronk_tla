@@ -61,6 +61,7 @@ RUNS=(
   "malina MCMalina Malina.cfg"
   "malina MCMalina MalinaLive.cfg"
   "malina CachedMalina CachedMalina.cfg"
+  "malina CachedMalina CachedMalinaLive.cfg"
   "malina CallbackGate CallbackGate.cfg"
   "speech MCSpeech Speech.cfg"
   "speech MCSpeech SpeechLive.cfg"
