@@ -43,6 +43,7 @@ batch sdk/kronk/model/config.go
 batch sdk/kronk/model/config_setup.go
 batch sdk/kronk/vram/vram.go
 batch sdk/kronk/model/batchgen_engine.go
+batch sdk/kronk/model/batchgen_errors.go
 batch sdk/kronk/model/batchgen_imc_prepare.go
 batch sdk/kronk/model/batchgen_resident.go
 batch sdk/kronk/model/batchgen_schedule.go
@@ -59,6 +60,8 @@ batch sdk/kronk/model/batchgen_decode.go
 batch sdk/kronk/model/batch_ext.go
 
 batchseq sdk/kronk/model/batchseq_engine.go
+batchseq sdk/kronk/embedding.go
+batchseq sdk/kronk/rerank.go
 batchseq sdk/kronk/model/batchseq_plan.go
 batchseq sdk/kronk/model/decision_engine.go
 batchseq sdk/kronk/model/decision_protocol.go
@@ -94,6 +97,7 @@ media sdk/kronk/model/caching_imc_media.go
 media sdk/kronk/model/caching_imc_media_tokens.go
 media sdk/kronk/model/batchgen_slot_start.go
 media sdk/kronk/model/batchgen_engine.go
+media sdk/kronk/model/batchgen_errors.go
 media sdk/kronk/model/model.go
 media sdk/kronk/model/batchgen_media_prepare.go
 media sdk/kronk/model/batchgen_imc_prepare.go

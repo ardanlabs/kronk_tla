@@ -3,8 +3,9 @@
 (* A model of the generation batch engine in sdk/kronk/model: submission,  *)
 (* the request queue, slot ownership, cancellation, finish, delivery to a  *)
 (* slow consumer, and stop.  The code is batchgen_engine.go,               *)
-(* batchgen_schedule.go, batchgen_finish.go, batchgen_delivery.go and      *)
-(* batchgen_shutdown.go, plus Model.chatStreaming, prepareTextBudget and   *)
+(* batchgen_schedule.go, batchgen_finish.go, batchgen_delivery.go,         *)
+(* batchgen_shutdown.go and failBatch in batchgen_errors.go, plus          *)
+(* Model.chatStreaming, prepareTextBudget and                              *)
 (* submitToBatchEngine in chat.go and active operations in model.go.       *)
 (* Text prefill follows batchgen_slot_start.go and batchgen_prefill_text.go. *)
 (* Manual sections 20.5.3 and 20.5.4 state the rules checked below.        *)
@@ -70,8 +71,10 @@
 (* finishStartSlot, except that they can fail a prefilling slot;           *)
 (* output-free decodes that are still in flight when the next step starts  *)
 (* (waitForPendingDecode); selectIdleSlot's ranking by reusable prefix,    *)
-(* continuation, empty slot, then first available (all choices here must  *)
-(* pass slotAvailable); prepareChat failures other than empty text;         *)
+(* continuation, empty slot, then first available, and with IMCRAMCopy off *)
+(* and an empty slot free, a continuation or else the empty slot (all      *)
+(* choices here must pass slotAvailable; imc/SlotOnly covers the ranking); *)
+(* prepareChat failures other than empty text;                             *)
 (* the timeout of the context given to stop; and Model.Unload after stop   *)
 (* returns (admission covers it).  The stream buffer is ChanCap, not       *)
 (* 32.                                                                     *)
@@ -102,7 +105,9 @@ CONSTANTS
     \* @type: Bool;
     SlotErrors,     \* TRUE: a slot can fail on its own (start, prepare, staging, sampling, MTP)
     \* @type: Bool;
-    DecodeCanFail,  \* TRUE: the shared decode (processTargetBatch) can fail
+    DecodeCanFail,  \* TRUE: llama can reject the shared decode (ret -1 or 1, no Go error)
+    \* @type: Bool;
+    DecodeFatal,    \* TRUE: the shared decode can fail in any other way
     \* @type: Set(Str);
     EmptyPrompts,   \* text jobs whose complete render tokenizes to zero tokens
     \* @type: Set(Str);
@@ -113,6 +118,7 @@ ASSUME /\ QueueCap \in Nat \ {0}
        /\ MaxDeltas \in Nat
        /\ SlotErrors \in BOOLEAN
        /\ DecodeCanFail \in BOOLEAN
+       /\ DecodeFatal \in BOOLEAN
        /\ EmptyPrompts \subseteq Jobs
        /\ Stuck \subseteq Jobs
        /\ NoJob \notin Jobs
@@ -658,6 +664,19 @@ Stage(s) ==
 \* decodeBatch.  Generation can fill the batch, or a prompt can use the
 \* last of the shared budget.  In either case the remaining prompts wait
 \* for the next batch.  An empty batch cannot defer work or be decoded.
+\*
+\* A failed decode calls failBatch, which picks the slots to finish.  llama
+\* rejects a batch with ret -1 (invalid input) before it touches memory and
+\* with ret 1 (no room in the KV cache) after it has put the cells back, so
+\* for those two, with no Go error, failBatch finishes only the active slots
+\* that have a row in the batch (batchOnly; a row names the slot's sequence
+\* in sequenceID or extraSequenceIDs, and the owner of a media contribution
+\* staged straight into the native batch counts as having rows).  Any other
+\* failure (a Go error from the call or from llama.Synchronize, any other
+\* ret, a tray over NBatch) finishes every active slot: the code treats the
+\* shared context as uncertain.  Every failure did that before Kronk
+\* 242e24a7 (issue 1374).  A parked slot is not active and is left alone by
+\* both; so are the jobs that wait, and the engine goes on to the next batch.
 DecodeBatch ==
     /\ epc = "stage"
     /\ todo = {} \/ (rows # {} /\ OnlyPrefillLeft)
@@ -668,11 +687,14 @@ DecodeBatch ==
                /\ todo' = {s \in Slots : sactive[s] /\ \E r \in rows : r[1] = s}
             \/ /\ DecodeCanFail
                /\ epc' = "failed"
+               /\ todo' = {s \in Slots : sactive[s] /\ \E r \in rows : r[1] = s}
+            \/ /\ DecodeFatal
+               /\ epc' = "failed"
                /\ todo' = {s \in Slots : sactive[s]}
     /\ Skip
     /\ UNCHANGED <<cancelled, queueVars, rows, wake, stopVars>>
 
-\* processBatch after a failed decode: finishSlot(s, err) for every slot.
+\* failBatch: finishSlot(s, err) for each slot DecodeBatch chose.
 \* finishSlot does nothing for a slot that is not active.
 DecodeFailed(s) ==
     /\ epc = "failed"
@@ -918,9 +940,10 @@ ResidentOnlyAfterSuccess ==
 \* in a failed decode has failed by the time the failure has been handled.
 \* A failed job never turns into a success, and by ResidentOnlyAfterSuccess
 \* it leaves no resident sequence.  Every slot with a row is active at the
-\* decode and DecodeFailed finishes every active slot, so what this checks
-\* is that a slot finished with an error is counted as failed even when it
-\* parks to deliver the error (ParkSlot).
+\* decode and DecodeFailed finishes at least the active slots with a row,
+\* so what this checks is that failBatch leaves none of them out and that
+\* a slot finished with an error is counted as failed even when it parks
+\* to deliver the error (ParkSlot).
 FailedDecodeFailsAll ==
     (epc = "failed" /\ todo = {}) =>
         \A r \in rows : result[r[2]] \in {"err", "cancel"}
@@ -999,7 +1022,10 @@ StopLeavesNothing ==
 \* 20.5.4: "Cancellation and errors clear the affected state without
 \* disturbing other jobs."  A failed decode ends only jobs that had a row in
 \* it: every slot the failure is about to finish has a row in the batch.
-\* This does not hold; BatchEngineKnown.cfg lists it.
+\* It holds when llama rejects the batch (BatchEngineReject.cfg; Kronk
+\* 242e24a7, issue 1374).  It does not hold for the other failures
+\* (DecodeFatal), which end every active slot on purpose;
+\* BatchEngineKnown.cfg lists that.
 DecodeFailureSparesOthers ==
     epc = "failed" => \A s \in todo : \E r \in rows : r[1] = s
 

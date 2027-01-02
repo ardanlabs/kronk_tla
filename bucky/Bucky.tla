@@ -33,8 +33,10 @@
 (* resource under the permit (the state), a stream has no context of its   *)
 (* own (only Close ends it), the permit is released by the worker itself   *)
 (* after its last native call, and Model.Unload has no wait of its own.    *)
-(* Bucky still holds shutdown while waiting for active users, unlike the   *)
-(* llama handle which closes admission and unlocks before draining.        *)
+(* Since Kronk #1377 Unload closes admission under b.shutdown and unlocks  *)
+(* before it waits for active users, as the llama handle does; a wait that *)
+(* times out reopens admission.  Before1377 = TRUE keeps the code before   *)
+(* that change for the traces in BuckyKnown.cfg.                           *)
 (* (PermitCoversNativeWork holds by construction once StateUnderPermit     *)
 (* does: what makes it true in Go is that every native call returns        *)
 (* before releaseModel runs, stream.go release and the defer order in      *)
@@ -48,8 +50,8 @@
 (* goroutine in Transcribe and its variants (the deferred releaseModel     *)
 (* and statePool.release run, so they end like an error); panics in        *)
 (* native code (nothing recovers them: the process ends); a second Unload  *)
-(* running at the same time (it waits for b.shutdown and then returns      *)
-(* "already unloaded" or waits in turn); callers that use                  *)
+(* running at the same time (it finds shutdownFlag set and returns         *)
+(* "already unloaded or unloading" at once); callers that use              *)
 (* sdk/bucky/model.Model directly, without the Bucky wrapper (Model.Unload *)
 (* does not wait for them); and the pool engine, which is the subject of   *)
 (* pool.  A request identity is reused only after its previous use         *)
@@ -75,7 +77,9 @@ CONSTANTS
     \* @type: Bool;
     OwnersClose,    \* TRUE: whoever opened a stream is certain to call Close
     \* @type: Bool;
-    UnloadTimesOut  \* TRUE: the context given to Unload is certain to end
+    UnloadTimesOut, \* TRUE: the context given to Unload is certain to end
+    \* @type: Bool;
+    Before1377      \* TRUE: sdk/bucky as it was before Kronk #1377
 
 ASSUME /\ QueueDepth \in Nat
        /\ States # {}
@@ -83,6 +87,7 @@ ASSUME /\ QueueDepth \in Nat
        /\ StartCanPanic \in BOOLEAN
        /\ OwnersClose \in BOOLEAN
        /\ UnloadTimesOut \in BOOLEAN
+       /\ Before1377 \in BOOLEAN
 
 \* cap(b.admissionCh) in NewWithContext.
 Capacity == Cardinality(States) + QueueDepth
@@ -288,12 +293,13 @@ Call(r, s) ==
     /\ UNCHANGED <<libVars, handleVars, permits, active, avail, st, cancelled,
                    gone, closed>>
 
-\* acquireModel, the mutex section: refuse an unloaded handle, else
-\* activeStreams.Add(1).  Unload holds the same mutex for its whole wait, and
-\* Lock does not look at the request's context.
+\* acquireModel, the mutex section: refuse a handle whose shutdownFlag is
+\* set (ErrModelUnavailable), else activeStreams.Add(1).  Unload holds the
+\* mutex only to set or clear the flag.  Before #1377 it held it for its
+\* whole wait, and Lock does not look at the request's context.
 Enter(r) ==
     /\ pc[r] = "enter"
-    /\ upc # "wait"
+    /\ Before1377 => upc # "wait"
     /\ IF flag
        THEN Leave(r) /\ UNCHANGED active
        ELSE /\ active' = active + 1
@@ -369,16 +375,19 @@ SyncReturn(r) ==
                    cancelled, gone, closed>>
 
 \* Model.NewStream before it waits for a state: it applies the caller's
-\* StreamOption functions, and one of them panics.  Bucky.NewStream has no
-\* defer between acquireModel and the return of Model.NewStream, so nothing
-\* releases the permit or the count.  No state has been taken yet.  (After
-\* the state is taken, newStreamVAD and newStreamWithVAD call only native
-\* code and channel make/go, which have no Go panic to recover.)
+\* StreamOption functions, and one of them panics (a nil option is enough).
+\* Bucky.NewStream defers releaseModel for a start that returns no stream,
+\* so the panic leaves through the release of the permit and the count.
+\* Before #1377 there was no defer and nothing released them.  No state has
+\* been taken yet.  (After the state is taken, newStreamVAD and
+\* newStreamWithVAD call only native code and channel make/go, which have
+\* no Go panic to recover; the worker starts in the last statement, so a
+\* start that panics never has a worker that releases as well.)
 StreamPanic(r) ==
     /\ StartCanPanic
     /\ pc[r] = "state"
     /\ shape[r] = "stream"
-    /\ pc' = [pc EXCEPT ![r] = "panicked"]
+    /\ pc' = [pc EXCEPT ![r] = IF Before1377 THEN "panicked" ELSE "rel"]
     /\ UNCHANGED <<libVars, handleVars, permits, active, avail, shape, st,
                    cancelled, gone, closed>>
 
@@ -485,15 +494,20 @@ CloseCall(r) ==
                    cancelled, gone>>
 
 -----------------------------------------------------------------------------
-\* Bucky.Unload: b.shutdown.Lock and the shutdownFlag check.
+\* Bucky.Unload, the mutex section: with shutdownFlag set it returns
+\* "already unloaded or unloading"; else it sets the flag and unlocks.  From
+\* here acquireModel refuses every request.  (Before #1377 the flag was set
+\* only when the wait was over, and the mutex stayed held.)
 UnloadBegin ==
     /\ upc = "idle"
     /\ hstate # "none"
     /\ expired' = FALSE
     /\ IF flag
-       THEN ures' = "already" /\ UNCHANGED upc
-       ELSE upc' = "wait" /\ UNCHANGED ures
-    /\ UNCHANGED <<libVars, hstate, flag, reqVars>>
+       THEN ures' = "already" /\ UNCHANGED <<upc, flag>>
+       ELSE /\ upc' = "wait"
+            /\ flag' = ~Before1377
+            /\ UNCHANGED ures
+    /\ UNCHANGED <<libVars, hstate, reqVars>>
 
 \* The environment: the context given to Unload is done.  Unload adds a five
 \* second timeout when the caller gave no deadline.
@@ -503,8 +517,9 @@ UnloadDeadline ==
     /\ expired' = TRUE
     /\ UNCHANGED <<libVars, hstate, flag, upc, ures, reqVars>>
 
-\* Bucky.Unload: the loop sees activeStreams.Load() = 0, sets shutdownFlag
-\* and unlocks.  No request can count up in between: that needs the mutex.
+\* Bucky.Unload: the loop sees activeStreams.Load() = 0 and goes on to
+\* Model.Unload.  No request can count up in between: the flag is set.
+\* (Before #1377 this step set the flag and unlocked.)
 UnloadMark ==
     /\ upc = "wait"
     /\ active = 0
@@ -512,17 +527,22 @@ UnloadMark ==
     /\ upc' = "model"
     /\ UNCHANGED <<libVars, hstate, expired, ures, reqVars>>
 
-\* Bucky.Unload: <-ctx.Done() in the loop's select.  The loop looks at the
-\* count only after each 100 ms sleep, so the count may already be zero
-\* when the context ends; the guard does not ask for it to be above zero.
-\* (It also lets an Unload that would find zero at its first look time out,
-\* which Go does not do; no rule depends on that.)
+\* Bucky.Unload: <-ctx.Done() in the loop's select, then the mutex section
+\* that clears shutdownFlag: the handle accepts requests again.  The loop
+\* looks at the count only after each 100 ms sleep, so the count may
+\* already be zero when the context ends; the guard does not ask for it to
+\* be above zero.  (It also lets an Unload that would find zero at its
+\* first look time out, which Go does not do; no rule depends on that.
+\* Between the end of the context and the mutex section a request is still
+\* refused and a second Unload still returns "already"; both are the same
+\* as if they had come just before this step.)
 UnloadBusy ==
     /\ upc = "wait"
     /\ expired
+    /\ flag' = FALSE
     /\ upc' = "idle"
     /\ ures' = "busy"
-    /\ UNCHANGED <<libVars, hstate, flag, expired, reqVars>>
+    /\ UNCHANGED <<libVars, hstate, expired, reqVars>>
 
 \* Model.Unload: statePool.close frees every state, whether or not it is in
 \* p.avail, then whisper.Free.  It does not look at the context and does not
@@ -568,10 +588,11 @@ Fairness ==
     /\ \A i \in Inits : WF_vars(InitStep(i))
     /\ WF_vars(NewLoad)
     \* sync.Mutex does not starve a waiter: a New waiting for initMu gets it
-    \* between two Init calls, and a request waiting for b.shutdown gets it
-    \* between two Unload calls.
+    \* between two Init calls.  Before #1377 a request waiting for b.shutdown
+    \* got it between two Unload calls; now nothing holds that mutex across
+    \* a wait and Enter is one of the steps of RequestStep below.
     /\ SF_vars(NewCheck)
-    /\ \A r \in Requests : SF_vars(Enter(r))
+    /\ Before1377 => \A r \in Requests : SF_vars(Enter(r))
     /\ \A r \in Requests : WF_vars(RequestStep(r))
     \* A channel serves its blocked receivers in the order they arrived: a
     \* request waiting for a state is not passed over for ever.
@@ -614,8 +635,8 @@ CapacityRespected == Cardinality(Holders) <= Capacity
 \* 20.8.2: "Release admission and state on success, error and
 \* cancellation."  The permits taken are exactly those of the requests that
 \* own one; a permit that nobody will give back, or one given back twice,
-\* makes the two differ.  (Needs StartCanPanic = FALSE, and so do
-\* CounterMatchesCounted and QuiescentClean.)
+\* makes the two differ.  (With Before1377 this and the next two rules
+\* fail when StartCanPanic = TRUE: BuckyKnown.cfg, Kronk issue 1368.)
 PermitsMatchHolders == permits = Cardinality(Holders)
 
 \* Bucky.activeStreams counts exactly the requests between its Add(1) and
@@ -658,10 +679,16 @@ QuiescentClean ==
 PermitCoversNativeWork ==
     \A r \in Requests : NativeWork(r) => r \in Holders /\ st[r] # NoState
 
-\* Once the handle is marked unloaded, no request is counted, waiting,
-\* admitted or running.
+\* Once Unload has seen the count at zero and cleanup has started, no
+\* request is counted, waiting, admitted or running.
+CleanupStarted == upc = "model" \/ hstate = "freed"
 NoRequestAfterMarked ==
-    flag => Counted = {} /\ permits = 0 /\ \A r \in Requests : ~NativeWork(r)
+    CleanupStarted => Counted = {} /\ permits = 0 /\ \A r \in Requests : ~NativeWork(r)
+
+\* Unload: "rejects new requests with ErrModelUnavailable".  While the flag
+\* is set no request is counted that was not counted already.
+NoNewEntryStep == flag => Counted' \subseteq Counted
+NoNewEntry == [][NoNewEntryStep]_vars
 
 \* 20.8.2: "prevent unload from destroying a context in use."  Model.Unload
 \* frees every state and the context: by then none is held and no native
@@ -669,14 +696,16 @@ NoRequestAfterMarked ==
 NoUseAfterFree ==
     hstate = "freed" => Owners = {} /\ \A r \in Requests : ~NativeWork(r)
 
-\* A handle that is marked unloaded has been freed or is being freed.
-MarkedMeansFreed == flag => hstate = "freed" \/ upc = "model"
+\* A handle that is marked unloaded has been freed or an Unload is running
+\* on it.  Unload: "If the wait times out or is canceled, the handle accepts
+\* requests again": no flag is left behind by an Unload that returned busy.
+MarkedMeansFreed == flag => hstate = "freed" \/ upc # "idle"
 
 \* An Unload that reports success has freed the native context.
 UnloadOkMeansFreed == ures = "ok" => hstate = "freed"
 
 \* (The safety rules that BuckyKnown.cfg lists are the three above that
-\* fail with StartCanPanic = TRUE.)
+\* fail with StartCanPanic = TRUE and Before1377 = TRUE.)
 
 -----------------------------------------------------------------------------
 (* Liveness.  Checked under Fairness. *)
@@ -684,9 +713,11 @@ UnloadOkMeansFreed == ures = "ok" => hstate = "freed"
 \* 20.5.3: "Propagate cancellation into waits".  A request whose context is
 \* done leaves the wait for b.shutdown without waiting for Unload to finish.
 \* This is liveness, not safety: any code, fixed or not, passes through a
-\* state where the context is done and the request has not yet seen it.  It
-\* holds only because Unload's own context ends (UnloadTimesOut); it fails
-\* without that: BuckyKnown.cfg.
+\* state where the context is done and the request has not yet seen it.
+\* BuckyLiveDrain.cfg checks it with an Unload whose context never ends
+\* and a stream nobody closes.  Before #1377 it held only because Unload's
+\* own context ends (UnloadTimesOut) and failed without that: BuckyKnown.cfg,
+\* Kronk issue 1367.
 CancelledEntryEnds ==
     \A r \in Requests : (pc[r] = "enter" /\ cancelled[r]) ~> pc[r] # "enter"
 

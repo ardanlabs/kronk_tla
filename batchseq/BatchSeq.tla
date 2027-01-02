@@ -7,6 +7,12 @@
 (* with beginActiveOperation. The engine goroutine owns the shared native *)
 (* batch and context, even after a cancelled caller leaves. Model.Unload  *)
 (* (model.go) waits for both doneCh and drain.Wait before freeing either. *)
+(* Kronk.Embeddings and Kronk.Rerank (sdk/kronk) put the handle's counter *)
+(* in the context (drain.ActiveStreamsKey).  A caller of run that leaves  *)
+(* on ctx.Done adds one to it for its job, and job.complete takes it      *)
+(* back, so Kronk.ActiveStreams covers the job until the engine has       *)
+(* answered it.  Kronk.Decision and direct callers of this package carry  *)
+(* no such key.                                                           *)
 (* Manual sections 20.5.3 and 20.5.5 give the rules checked below.        *)
 (*                                                                         *)
 (* The engines share submission, collection, evaluation and completion.  *)
@@ -35,9 +41,18 @@
 (*     those checks up to the first ctx.Err in run.                       *)
 (*   - Work that only the engine goroutine can see (building the schedule) *)
 (*     is part of the step that precedes it.                               *)
-(*   - job.complete is a sync.Once around a send on a channel with room    *)
-(*     for one value.  It is modelled as "the first completion wins" and   *)
-(*     never blocks, whether or not the caller still waits.                *)
+(*   - job.complete is one section of job.mu (Decision: a sync.Once)       *)
+(*     around a send on a channel with room for one value.  It is          *)
+(*     modelled as "the first completion wins" and never blocks, whether   *)
+(*     or not the caller still waits.                                      *)
+(*   - A caller that leaves on ctx.Done takes job.mu, reads job.completed  *)
+(*     and adds to the handle's counter.  The select has already chosen    *)
+(*     ctx.Done, and a context stays done, so the choice and the section   *)
+(*     are one step at the time of the section.                            *)
+(*   - The handle's own count of the caller (acquireAdmission to           *)
+(*     releaseAdmission) is not a variable.  It is taken before            *)
+(*     beginActiveOperation and given back after endActiveOperation, so    *)
+(*     a caller that Model.activeStreams counts is counted by the handle.  *)
 (*   - Unload's wait loop may see ctx.Done after activeStreams reached     *)
 (*     zero; UnloadTimeout needs activeStreams > 0.  Such a run ends as    *)
 (*     one where the timeout comes just before the last End, with every    *)
@@ -74,6 +89,11 @@ CONSTANTS
     UnloadCanTimeOut,  \* TRUE: the context given to Model.Unload may end while it
                        \* waits.  Always possible in Go: Unload gives a context with
                        \* no deadline one of 5 seconds.
+    \* @type: Bool;
+    JobHoldsHandle,    \* TRUE: the caller's context carries drain.ActiveStreamsKey
+                       \* (Kronk.Embeddings and Kronk.Rerank since Kronk PR 1378).
+                       \* FALSE: sdk/kronk/model called directly, and Kronk before
+                       \* that change.  Decision never reads the key.
     \* @type: <<Int, Int>>;
     NoRow
 
@@ -89,6 +109,7 @@ ASSUME /\ MaxItems \in Nat \ {0}
        /\ MaxCancels \in Nat
        /\ TokenLimitSplits \in BOOLEAN
        /\ UnloadCanTimeOut \in BOOLEAN
+       /\ JobHoldsHandle \in BOOLEAN
 
 VARIABLES
     \* @type: Str;
@@ -139,13 +160,16 @@ VARIABLES
     \* @type: Int -> (Int -> <<Int, Int>>);
     outs,        \* outs[r]: job.outputs
     \* @type: Int -> Str;
-    res          \* res[r]: what job.complete put into resultCh
+    res,         \* res[r]: what job.complete put into resultCh
+    \* @type: Int -> Bool;
+    held         \* held[r]: job.active is set: the job holds one count of
+                 \* Kronk.activeStreams for a caller that has left
 
 cfgVars    == <<runtime, len>>
 unloadVars == <<unloaded, upc, batchFreed, ctxFreed>>
 admVars    == <<stopped, accepting, shutClosed, engErr>>
 loopVars   == <<epc, active, entries, termErr>>
-jobVars    == <<next, outs, res>>
+jobVars    == <<next, outs, res, held>>
 callVars   == <<pc, cancelled, outcome, rows>>
 
 vars == <<cfgVars, callVars, streams, unloadVars, admVars, submitters, queue,
@@ -182,11 +206,16 @@ Told(cause) == IF cause = "decode" THEN "collateral" ELSE "stopped"
 
 NoResults == [r \in Requests |-> "none"]
 
-\* job.complete for every request r with want[r] # "none".  sync.Once: only
-\* the first completion of a job has any effect.
+\* The engine reads the key only in batchSeqEngine.run.
+Keyed == JobHoldsHandle /\ runtime = "batchseq"
+
+\* job.complete for every request r with want[r] # "none".  Only the first
+\* completion of a job has any effect; it also gives back the count the job
+\* holds (j.active.Add(-1)), in the same section of job.mu.
 \* @type: (Int -> Str) => Bool;
 Complete(want) ==
-    res' = [r \in Requests |-> IF res[r] = "none" THEN want[r] ELSE res[r]]
+    /\ res' = [r \in Requests |-> IF res[r] = "none" THEN want[r] ELSE res[r]]
+    /\ held' = [r \in Requests |-> held[r] /\ ~(res[r] = "none" /\ want[r] # "none")]
 
 All(S, result) == [r \in Requests |-> IF r \in S THEN result ELSE "none"]
 
@@ -248,6 +277,7 @@ StateTypes ==
     /\ next \in [Requests -> 0..MaxItems]
     /\ outs \in [Requests -> [1..MaxItems -> Inputs \cup {NoRow}]]
     /\ res \in [Requests -> Results \cup {"none"}]
+    /\ held \in [Requests -> BOOLEAN]
 
 TypeOK ==
     /\ StateTypes
@@ -280,6 +310,7 @@ Init ==
     /\ next = [r \in Requests |-> 0]
     /\ outs = [r \in Requests |-> [k \in 1..MaxItems |-> NoRow]]
     /\ res = NoResults
+    /\ held = [r \in Requests |-> FALSE]
 
 -----------------------------------------------------------------------------
 (* The caller: Model.Embeddings, Model.Rerank or Model.Decision. *)
@@ -356,21 +387,26 @@ EnqueueDone(r) ==
 
 \* run: the select over job.resultCh, ctx.Done and doneCh.  A cancelled
 \* caller leaves; whatever the engine sends later stays in the channel.
+\* With the handle's counter in its context it first takes job.mu and, if
+\* the job is not completed, adds one to the counter and stores it in
+\* job.active.
 Wait(r) ==
     /\ pc[r] = "wait"
     /\ \/ /\ res[r] # "none"
           /\ outcome' = [outcome EXCEPT ![r] = res[r]]
           /\ rows' = [rows EXCEPT ![r] = IF res[r] = "ok" THEN outs[r] ELSE @]
+          /\ UNCHANGED held
        \/ /\ cancelled[r]
           /\ outcome' = [outcome EXCEPT ![r] = "cancel"]
+          /\ held' = [held EXCEPT ![r] = Keyed /\ res[r] = "none"]
           /\ UNCHANGED rows
        \/ /\ epc = "exited"
           /\ res[r] = "none"                 \* the default branch after doneCh
           /\ outcome' = [outcome EXCEPT ![r] = Told(StopCause)]
-          /\ UNCHANGED rows
+          /\ UNCHANGED <<rows, held>>
     /\ pc' = [pc EXCEPT ![r] = "end"]
     /\ UNCHANGED <<cfgVars, cancelled, streams, unloadVars, admVars,
-                   submitters, queue, loopVars, jobVars>>
+                   submitters, queue, loopVars, next, outs, res>>
 
 \* The deferred endActiveOperation.
 End(r) ==
@@ -405,7 +441,7 @@ LoopTop ==
             /\ termErr' = StopCause
             /\ epc' = "term"
        ELSE /\ epc' = IF active = <<>> THEN "recv" ELSE "collect"
-            /\ UNCHANGED <<active, queue, termErr, res>>
+            /\ UNCHANGED <<active, queue, termErr, res, held>>
     /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, admVars, submitters,
                    entries, next, outs>>
 
@@ -422,7 +458,7 @@ Receive ==
           /\ active' = <<Head(queue)>>
           /\ queue' = Tail(queue)
           /\ epc' = "recvChk"
-          /\ UNCHANGED <<termErr, res>>
+          /\ UNCHANGED <<termErr, res, held>>
     /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, admVars, submitters,
                    entries, next, outs>>
 
@@ -435,7 +471,7 @@ ReceiveCheck ==
             /\ termErr' = StopCause
             /\ epc' = "term"
        ELSE /\ epc' = "collect"
-            /\ UNCHANGED <<active, termErr, res>>
+            /\ UNCHANGED <<active, termErr, res, held>>
     /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, admVars, submitters,
                    queue, entries, next, outs>>
 
@@ -481,7 +517,7 @@ PreDecodeCheck ==
             /\ termErr' = StopCause
             /\ epc' = "term"
        ELSE /\ epc' = "eval"
-            /\ UNCHANGED <<entries, active, queue, termErr, res>>
+            /\ UNCHANGED <<entries, active, queue, termErr, res, held>>
     /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, admVars, submitters,
                    next, outs>>
 
@@ -494,7 +530,7 @@ PreDecodeCheck ==
 Evaluate ==
     /\ epc = "eval"
     /\ \/ /\ epc' = "store"
-          /\ UNCHANGED <<active, entries, termErr, res>>
+          /\ UNCHANGED <<active, entries, termErr, res, held>>
        \/ /\ "retryable" \in DecodeFailures
           /\ Complete(All(EntryJobs, "recovered"))
           /\ active' = SelectSeq(active, LAMBDA j : j \notin EntryJobs)
@@ -504,7 +540,7 @@ Evaluate ==
        \/ /\ "fatal" \in DecodeFailures
           /\ termErr' = "decode"
           /\ epc' = IF runtime = "decision" THEN "termFlag" ELSE "term"
-          /\ UNCHANGED <<active, entries, res>>
+          /\ UNCHANGED <<active, entries, res, held>>
     /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, admVars, submitters,
                    queue, next, outs>>
 
@@ -520,7 +556,7 @@ Store ==
                   ELSE outs[r][k]]]
     /\ epc' = "finish"
     /\ UNCHANGED <<cfgVars, callVars, streams, unloadVars, admVars, submitters,
-                   queue, active, entries, termErr, next, res>>
+                   queue, active, entries, termErr, next, res, held>>
 
 \* The loop over schedule.done, then completeCanceledBatchSeqJobs.
 Finish ==
@@ -804,6 +840,18 @@ QuiescentClean ==
     => /\ streams = 0
        /\ submitters = 0
        /\ queue = <<>> /\ active = <<>> /\ entries = <<>>
+       /\ \A r \in Requests : ~held[r]
+
+\* Same sentence, for the count a job takes on the handle when its caller
+\* leaves.  Only a job the engine has yet to answer holds one, its caller
+\* has left on its own context, and the job is somewhere the engine will
+\* look: every count is one job.complete away from being given back.
+JobCountReturned ==
+    \A r \in Requests :
+        held[r] => /\ res[r] = "none"
+                   /\ cancelled[r]
+                   /\ pc[r] \in {"end", "done"}
+                   /\ r \in Range(queue) \cup Range(active) \cup EntryJobs
 
 \* Neither a cancelled caller nor a timeout stands in for worker exit.
 StopMeansExited ==
@@ -822,13 +870,23 @@ NoUseAfterFree ==
 UnloadMeansIdle ==
     upc = "done" => \A r \in Requests : pc[r] \in {"idle", "opAdd", "opChk", "done"}
 
+\* A request the handle counts: its call is in progress, or its job holds
+\* the count its caller left behind.
+HandleCounts(r) == pc[r] \in Counted \/ held[r]
+
 \* 20.5.3: "A permit lasts through the return of a synchronous operation"
 \* and "A caller's deadline does not prove that native work has stopped."
-\* Every input in a running decode belongs to a call that is still counted.
-\* This does not hold: a cancelled caller returns at once and the decode
-\* that carries its inputs runs on.  BatchSeqKnown.cfg lists it.
+\* 20.5.5: "Release admission when the caller returns, but keep the request
+\* in ActiveStreams() until the owner finishes with it."
+\* Every input in a running decode belongs to a request that is still
+\* counted.  Embeddings and Rerank through a Kronk handle keep this since
+\* Kronk PR 1378 (issue 1375): BatchSeqActive.cfg.  Without the counter in
+\* the context a cancelled caller returns at once and the decode that
+\* carries its inputs runs on for a request nobody counts: Decision
+\* (DecisionActive.cfg) and the code before that change
+\* (BatchSeqKnown.cfg).
 ActiveCoversNativeWork ==
-    epc = "eval" => \A r \in EntryJobs : pc[r] \in Counted
+    epc = "eval" => \A r \in EntryJobs : HandleCounts(r)
 
 \* 20.5.3: "Check the backend's shutdown contract before reusing a handle."
 \* A model that is not marked unloaded has a running engine, unless a decode
@@ -846,6 +904,10 @@ CanRetryUnload ==
 \* share a decode with them included.
 RequestEnds ==
     \A r \in Requests : pc[r] \notin {"idle", "done"} ~> pc[r] = "done"
+
+\* A job gives back the count it holds: the handle does not stay busy for
+\* a caller that has left.
+JobCountEnds == \A r \in Requests : held[r] ~> ~held[r]
 
 \* A worker that shuts down drains all submissions, even after a timeout.
 LoopExits == ~accepting ~> epc = "exited"

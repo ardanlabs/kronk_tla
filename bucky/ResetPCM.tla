@@ -33,7 +33,8 @@ Initial ==
     /\ frame = <<>>
 
 \* doReset stores true before emitting EventReset and acknowledging. It
-\* touches neither producer buffer, and it does not drain the input queue.
+\* touches neither producer buffer. (run drains the input queue before
+\* doReset; nothing is queued here.)
 Reset ==
     /\ phase = "reset"
     /\ \/ ResetClear /\ resetPCM' = TRUE

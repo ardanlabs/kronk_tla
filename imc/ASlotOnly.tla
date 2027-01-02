@@ -9,16 +9,25 @@ JobShape ==
         /\ job[j].pc = "queued" => job[j].at = 0 /\ job[j].pos = 0
         /\ job[j].pc \in {"fill", "gen"} => job[j].at \in Slots
 
+\* A resident is the prompt of a delivered request with its answer.
+ResidentShape ==
+    \A s \in Slots : slot[s].rec = 0 \/ (slot[s].rec - 1) \in Targets
+
 Safety ==
     /\ JobShape
+    /\ ResidentShape
     /\ SlotOwned
     /\ OwnPrefixOnly
     /\ ResidentIsNative
 
 \* Check Init => IndInv, then IndInit /\ Next => IndInv'.  The proof holds
-\* for any number of requests: `left` only bounds the TLC run.  The slot
-\* rule IdleHistoryKept is not part of it; see SlotOnlyKeep.cfg.
-IndInv == TypeOK /\ Safety
+\* for any number of requests: `left` only bounds the TLC run.  With the
+\* slot choice of Kronk 581c33c3 it covers IdleHistoryKept as well.  The
+\* slot rules OwnHistoryUsed and NewestHistoryKept are not part of it; see
+\* SlotOnlyResume.cfg and SlotOnlyFull.cfg.
+Kept == EmptyFirst => IdleHistoryKept
+
+IndInv == TypeOK /\ Safety /\ Kept
 
 \* IndInv with TypeOK generated one field at a time.
 IndInit ==
@@ -33,6 +42,8 @@ IndInit ==
                   pos |-> pos[j], cancelled |-> cancelled[j]]]
     /\ rewind \in RewindModes
     /\ left \in 0..MaxPlans
-    /\ taken \in BOOLEAN
+    /\ newest \in 0..NSlots
+    /\ taken \in BOOLEAN /\ skipped \in BOOLEAN /\ dropped \in BOOLEAN
     /\ Safety
+    /\ Kept
 =============================================================================

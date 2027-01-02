@@ -36,8 +36,10 @@
 (* blocking (hasRunnableSlots, resumeMediaSetup), and the worker calls     *)
 (* wake after done so an idle loop looks again.  A slot whose worker has   *)
 (* not finished is skipped by releaseCanceledSlots and keeps its slot.     *)
-(* Only two paths end such a slot: a failed decode (processBatch calls     *)
-(* finishSlot on every slot) and drainSlots at stop.  Both go through      *)
+(* Only two paths end such a slot: a failed decode that is not a rejected  *)
+(* batch (failBatch calls finishSlot on every active slot) and drainSlots  *)
+(* at stop.  A batch llama rejects (ret -1 or 1) ends only the slots with  *)
+(* rows in it, and a preparing slot has none.  Both go through             *)
 (* freeSlotResources, where mediaSetup.free calls cancel and then waits    *)
 (* for done before it frees anything.                                      *)
 (*                                                                         *)
@@ -552,9 +554,10 @@ FillSlots ==
 
 \* processBatch after admission: stageGeneration (a cancelled job is
 \* finished) and the decode of the running slots.  On success each running
-\* slot finishes or needs one more round; a failed decode calls finishSlot
-\* on every slot, preparing ones included.  With no rows staged nothing is
-\* decoded.
+\* slot finishes or needs one more round.  A batch llama rejects ends the
+\* running slots, which are the ones with rows in it (failBatch, batchOnly);
+\* any other failed decode calls finishSlot on every slot, preparing ones
+\* included.  With no rows staged nothing is decoded.
 Decode ==
     LET Run == {k \in Slots : sjob[k] # NoJob /\ ms[k] = "ready"}
     IN  /\ epc = "decode"
@@ -569,6 +572,11 @@ Decode ==
                          /\ gen' = [j \in Jobs |-> IF \E k \in more : sjob[k] = j THEN 1 ELSE gen[j]]
                          /\ epc' = "top"
                          /\ UNCHANGED <<cur, mode>>
+                \/ /\ DecodeCanFail
+                   /\ ReleaseSlots(Run, [k \in Run |-> "err"], held)
+                   /\ ClearSlots(Run)
+                   /\ epc' = "top"
+                   /\ UNCHANGED <<gen, cur, mode>>
                 \/ /\ DecodeCanFail
                    /\ epc' = "finAll"
                    /\ mode' = "decode"

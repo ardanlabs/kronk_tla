@@ -105,4 +105,7 @@ IndInv ==
     /\ EmptyRejected
     /\ StreamsCounted /\ NothingHeldAtClose /\ QuiescentHoldsNothing
     /\ SubmitBarrier /\ StopLeavesNothing
+    \* Only a failure that is not a rejected batch may end a slot without
+    \* rows (ABatchEngineReject.cfg).
+    /\ DecodeFatal \/ DecodeFailureSparesOthers
 =============================================================================
