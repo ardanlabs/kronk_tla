@@ -129,6 +129,7 @@ run imcsystem AIMCSystemPool IMCSystemPool induction+rules IndInit ImmutableStep
 run imcsystem ASystemSeed SystemSeed induction+rules IndInit
 run batch ABatchEngine ABatchEngine induction
 run batch ABatchEngine BatchEngineEmpty induction
+run batch ABatchEngine ABatchEngineReject induction
 run batch ToolBatch ToolBatch 8
 run batchseq ABatchSeq ABatchSeq induction
 # TLC explores both completely. Ten steps of the pool and Kronk rules take
@@ -143,9 +144,11 @@ run speech ASpeech Speech induction
 run speech ASpeechOutput SpeechOutput 21 --next=ReadRace --inv=Safety
 run speech ADeadSpeech DeadSpeech induction+rules
 # InitRetryable uses ENABLED; only TLC checks that clause.
-run bucky ABucky Bucky induction
+run bucky ABucky Bucky induction IndInv NoNewEntryStep
 run bucky ABuckyStream BuckyStream induction+rules
 run bucky ResetPCM ResetPCM 8
+# Nine steps reach every state of the paced producer.
+run bucky DecodeWindow DecodeWindow 9
 run malina AMalina Malina induction+rules
 run malina CachedMalina CachedMalina 16
 run malina CallbackGate CallbackGate 12

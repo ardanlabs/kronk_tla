@@ -23,6 +23,9 @@ IndInv ==
     /\ NoRequestAfterMarked
     /\ NoUseAfterFree
     /\ MarkedMeansFreed
-    /\ (hstate = "freed" \/ upc = "model") => flag
+    \* Unload sets the flag before its wait and clears it when the wait
+    \* times out (Before1377 = FALSE, as in Bucky.cfg).
+    /\ (hstate = "freed" \/ upc # "idle") => flag
+    /\ hstate = "freed" => upc = "idle"
     /\ UnloadOkMeansFreed
 =============================================================================

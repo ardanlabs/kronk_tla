@@ -25,6 +25,9 @@ BothRuntimes == {"batchseq", "decision"}
 \* The sequence-batch engine only.
 EngineOnly == {"batchseq"}
 
+\* The decision scheduler only.
+DecisionOnly == {"decision"}
+
 \* What evaluateSchedule does: every failed decode is fatal.
 FatalOnly == {"fatal"}
 

@@ -178,8 +178,10 @@ EngineDead == ~accepting /\ engErr = "decode"
 \* it.
 HandleReady == kstate = "ready" /\ ModelReady
 
-\* Kronk.activeStreams > 0.
-Busy == \E r \in Requests : apc[r] = "in"
+\* Kronk.activeStreams > 0: a call between acquireAdmission and
+\* releaseAdmission, or a job that holds the count of a caller that left
+\* (batchSeqEngine.run on ctx.Done, until job.complete).
+Busy == \E r \in Requests : apc[r] = "in" \/ held[r]
 
 \* Acquire returns the cached handle to r.
 Hit(r) ==

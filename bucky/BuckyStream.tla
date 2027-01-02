@@ -18,7 +18,8 @@
 (* voice-activity detector (when a heartbeat decodes, and whether it       *)
 (* commits, is a free choice); the heartbeat period; how many events and   *)
 (* batches the channels hold (InCap and EventsCap stand for 64 and 16);    *)
-(* FeedPCM conversion state (checked in ResetPCM.tla); empty feeds         *)
+(* FeedPCM conversion state (checked in ResetPCM.tla); how much of the     *)
+(* buffer a decode takes (checked in DecodeWindow.tla); empty feeds        *)
 (* (they return nil at once); event ordering (one goroutine sends on one  *)
 (* channel, so they arrive in the order sent); a failure of the Silero     *)
 (* detector in process (it ends the worker like a failed decode, and is    *)
@@ -31,6 +32,13 @@
 (* also allows Reset from any goroutine; a Reset that overlaps a Feed or   *)
 (* another Reset is left out (the worker serves resets one at a time, each *)
 (* with its own done channel, so the worker's side is the same).           *)
+(*                                                                         *)
+(* Kronk #1377 changed three things, and Before1377 = TRUE keeps the code  *)
+(* before it for the traces in BuckyStreamKnown.cfg: the worker drains     *)
+(* s.inC before it applies a Reset; it hands the result of the reset to    *)
+(* Reset, which returns an error for a failed flush; and Feed holds        *)
+(* s.feedMu from its check of closeC to its return, while the worker takes *)
+(* the same mutex for the drain that comes before the final flush.         *)
 (*                                                                         *)
 (* Run:  the command is at the top of BuckyStream.cfg and                  *)
 (*       BuckyStreamLive.cfg                                               *)
@@ -45,11 +53,14 @@ CONSTANTS
     \* @type: Int;
     EventsCap,      \* cap(s.events)
     \* @type: Bool;
-    EmitResetEvent  \* StreamConfig.EmitResetEvent
+    EmitResetEvent, \* StreamConfig.EmitResetEvent
+    \* @type: Bool;
+    Before1377      \* TRUE: stream.go as it was before Kronk #1377
 
 ASSUME /\ InCap \in Nat \ {0}
        /\ EventsCap \in Nat \ {0}
        /\ EmitResetEvent \in BOOLEAN
+       /\ Before1377 \in BOOLEAN
 
 VARIABLES
     \* @type: Str;
@@ -86,7 +97,8 @@ VARIABLES
     \* @type: Bool;
     pexp,         \* the context of the producer's current call is done
     \* @type: Bool;
-    rdone,        \* the done channel of the Reset in hand is closed
+    rdone,        \* the worker has answered on the done channel of the Reset
+                  \* in hand (closed it, before #1377)
     \* @type: Bool;
     gone,         \* the consumer has stopped reading
     \* @type: Bool;
@@ -114,7 +126,7 @@ evClosed == evCloses > 0
 doneClosed == doneCloses > 0
 
 TypeOK ==
-    /\ w \in {"select", "decode", "emit", "reset2", "reset3",
+    /\ w \in {"select", "decode", "emit", "reset2", "reset3", "closing",
               "exit1", "exit2", "exit3", "done"}
     /\ job \in {"none", "partial", "commit", "reset", "flush"}
     /\ pend \in {"none", "final", "error", "resetEv"}
@@ -129,7 +141,7 @@ TypeOK ==
     /\ closeReq \in BOOLEAN
     /\ cpc \in [Closers -> {"idle", "first", "other", "returned"}]
     /\ p \in {"idle", "feed", "rsend", "rwait"}
-    /\ pres \in {"none", "ok", "stopped", "closed", "ctx"}
+    /\ pres \in {"none", "ok", "stopped", "closed", "ctx", "failed"}
     /\ pexp \in BOOLEAN
     /\ rdone \in BOOLEAN
     /\ gone \in BOOLEAN
@@ -182,7 +194,7 @@ audioVars == <<buf, bufStale, inQ, inStale>>
 \* given up.
 After(j, e) ==
     CASE e = "error" -> "exit1"      \* run returns after an EventError
-      [] e = "resetEv" -> "reset3"   \* doReset returns; close(rr.done) is next
+      [] e = "resetEv" -> "reset3"   \* doReset returns; rr.done <- nil is next
       [] j = "commit" -> "select"    \* commit returns to the loop
       [] j = "reset" -> "reset2"     \* doReset goes on to clear the buffer
       [] OTHER -> "exit1"            \* finalFlush returns, then run
@@ -218,10 +230,14 @@ RecvIn ==
                    gone, failed, resetFailed, errQueued, sentOnClosed,
                    sentAfterError, mixed, okButFailed>>
 
-\* run, the select: rr := <-s.resetC, which is also the send in Reset; then
-\* doReset up to its decode.  Every batch still in s.inC was accepted by a
-\* Feed that returned before this Reset was called.  With FlushPending and
-\* audio in the buffer the worker decodes it; otherwise it goes straight to
+\* run, the select: rr := <-s.resetC, which is also the send in Reset
+\* (s.resetC has no buffer); then drainInput, and doReset up to its decode.
+\* Every batch in s.inC was accepted by a Feed that returned before this
+\* Reset was called.  The drain moves them all into s.buf, so the flush
+\* decodes them or the clearing discards them.  Before #1377 there was no
+\* drain and they stayed queued.  Either way inStale is what is still in
+\* s.inC when the worker turns to the reset.  With FlushPending and audio
+\* in the buffer the worker decodes it; otherwise it goes straight to
 \* clearing.
 RecvReset ==
     /\ w = "select"
@@ -229,11 +245,16 @@ RecvReset ==
     /\ p' = "rwait"
     /\ rdone' = FALSE
     /\ resetFailed' = FALSE
-    /\ inStale' = inQ
+    /\ IF Before1377
+       THEN UNCHANGED <<inQ, buf, bufStale>>
+       ELSE /\ inQ' = 0
+            /\ buf' = IF inQ > 0 THEN "some" ELSE buf
+            /\ bufStale' = (bufStale \/ inStale > 0)
+    /\ inStale' = inQ'
     /\ job' = "reset"
-    /\ \/ buf = "some" /\ w' = "decode"
+    /\ \/ buf' = "some" /\ w' = "decode"
        \/ w' = "reset2"
-    /\ UNCHANGED <<pend, buf, bufStale, inQ, evQ, exitVars, closeVars, pres,
+    /\ UNCHANGED <<pend, evQ, exitVars, closeVars, pres,
                    pexp, gone, failed, errQueued, sentOnClosed, sentAfterError,
                    mixed, okButFailed>>
 
@@ -249,17 +270,37 @@ Heartbeat ==
                    gone, failed, resetFailed, errQueued, sentOnClosed,
                    sentAfterError, mixed, okButFailed>>
 
-\* run, the select: <-s.closeC, then drainInput and finalFlush up to its
-\* decode.  With an empty buffer finalFlush returns and so does run.
-RecvClose ==
-    /\ w = "select"
-    /\ closeReq
+\* drainInput and finalFlush up to its decode.  With an empty buffer
+\* finalFlush returns and so does run.
+DrainAndFlush ==
     /\ inQ' = 0
     /\ inStale' = 0
     /\ buf' = IF inQ > 0 THEN "some" ELSE buf
     /\ bufStale' = (bufStale \/ inStale > 0)
     /\ job' = "flush"
     /\ w' = IF buf' = "some" THEN "decode" ELSE "exit1"
+
+\* run, the select: <-s.closeC.  The worker goes for s.feedMu and will not
+\* look at s.inC or s.resetC again.  Before #1377 there was no mutex and
+\* the drain followed at once.
+RecvClose ==
+    /\ w = "select"
+    /\ closeReq
+    /\ IF Before1377
+       THEN DrainAndFlush
+       ELSE w' = "closing" /\ UNCHANGED <<job, audioVars>>
+    /\ UNCHANGED <<pend, evQ, exitVars, closeVars, prodVars, rdone, gone,
+                   failed, resetFailed, errQueued, sentOnClosed, sentAfterError,
+                   mixed, okButFailed>>
+
+\* run, the closeC case: s.feedMu.Lock, drainInput, Unlock, then finalFlush
+\* up to its decode.  A Feed past its check of closeC holds the mutex until
+\* it returns, so its batch is queued before this drain or not at all.  The
+\* drain does not block, so the three are one step.
+CloseDrain ==
+    /\ w = "closing"
+    /\ p # "feed"
+    /\ DrainAndFlush
     /\ UNCHANGED <<pend, evQ, exitVars, closeVars, prodVars, rdone, gone,
                    failed, resetFailed, errQueued, sentOnClosed, sentAfterError,
                    mixed, okButFailed>>
@@ -290,9 +331,10 @@ DecodeOk ==
                    gone, failed, resetFailed, okButFailed>>
 
 \* s.decode returns an error.  process and finalFlush hand it to run, which
-\* calls emitEvent with the EventError and returns.  For doReset run closes
-\* rr.done first: "close(rr.done)" comes before "s.emitEvent" in the error
-\* branch.
+\* calls emitEvent with the EventError and returns.  For doReset run answers
+\* Reset first: "rr.done <- err" comes before "s.emitEvent" in the error
+\* branch, and the channel has room for it.  (Before #1377 it closed
+\* rr.done there, which told Reset nothing about the error.)
 DecodeFail ==
     /\ w = "decode"
     /\ failed' = TRUE
@@ -324,8 +366,9 @@ EmitDrop ==
                    sentAfterError, mixed, okButFailed>>
 
 \* doReset clears worker state and signals resetPCM for the producer's next
-\* conversion (ResetPCM.tla). Neither operation drains batches already in
-\* s.inC. Then EventReset, if configured; otherwise run closes rr.done.
+\* conversion (ResetPCM.tla). Neither operation touches s.inC; run drained
+\* it before doReset (RecvReset). Then EventReset, if configured; otherwise
+\* run answers on rr.done.
 ResetClear ==
     /\ w = "reset2"
     /\ buf' = "empty"
@@ -338,7 +381,7 @@ ResetClear ==
     /\ UNCHANGED <<job, inQ, inStale, exitVars, closeVars, prodVars, gone,
                    failed, resetFailed, mixed, okButFailed>>
 
-\* run: close(rr.done) after doReset returned nil.
+\* run: rr.done <- nil after doReset returned nil.
 ResetAck ==
     /\ w = "reset3"
     /\ rdone' = TRUE
@@ -384,17 +427,25 @@ Return(result) ==
     /\ pres' = result
     /\ pexp' = FALSE
 
-\* Feed is called: the first select, which looks at s.doneC only.
+\* Feed is called: the first select, which looks at s.doneC only; then
+\* s.feedMu.Lock and the check of s.closeC ("stream closed").  From here to
+\* its return Feed holds the mutex: p = "feed" says so.  The mutex is
+\* otherwise held only inside CloseDrain, so the Lock does not wait.  The
+\* three are one step: a worker that exits between the first select and
+\* the Lock is seen by the check of closeC or by the select that follows.
+\* Before #1377 there was no mutex and no check of closeC here.
 FeedCall ==
     /\ p = "idle"
     /\ IF doneClosed
        THEN pres' = "stopped" /\ UNCHANGED p
-       ELSE p' = "feed" /\ UNCHANGED pres
+       ELSE IF ~Before1377 /\ closeReq
+            THEN pres' = "closed" /\ UNCHANGED p
+            ELSE p' = "feed" /\ UNCHANGED pres
     /\ UNCHANGED <<w, job, pend, audioVars, evQ, exitVars, closeVars, pexp,
                    rdone, gone, failed, resetFailed, errQueued, sentOnClosed,
                    sentAfterError, mixed, okButFailed>>
 
-\* Feed, the second select: s.inC <- cp.  Feed returns nil.
+\* Feed, the last select: s.inC <- cp.  Feed returns nil.
 FeedSend ==
     /\ p = "feed"
     /\ inQ < InCap
@@ -404,17 +455,18 @@ FeedSend ==
                    closeVars, rdone, gone, failed, resetFailed, errQueued,
                    sentOnClosed, sentAfterError, mixed, okButFailed>>
 
-\* Feed, the second select, or one of the selects in Reset: <-s.doneC
-\* (ErrStreamStopped).
+\* Feed, the last select, or the second select in Reset: <-s.doneC
+\* (ErrStreamStopped).  Before #1377 the third select in Reset looked at
+\* s.doneC too; now it waits for the worker's answer or for its context.
 ProducerStopped ==
-    /\ p # "idle"
+    /\ p \in {"feed", "rsend"} \/ (Before1377 /\ p = "rwait")
     /\ doneClosed
     /\ Return("stopped")
     /\ UNCHANGED <<w, job, pend, audioVars, evQ, exitVars, closeVars, rdone,
                    gone, failed, resetFailed, errQueued, sentOnClosed,
                    sentAfterError, mixed, okButFailed>>
 
-\* Feed, the second select, or the second select in Reset: <-s.closeC
+\* Feed, the last select, or the second select in Reset: <-s.closeC
 \* ("stream closed").  The third select in Reset does not look at closeC.
 ProducerClosed ==
     /\ p \in {"feed", "rsend"}
@@ -445,12 +497,15 @@ ResetCall ==
                    rdone, gone, failed, resetFailed, errQueued, sentOnClosed,
                    sentAfterError, mixed, okButFailed>>
 
-\* Reset, the third select: <-done.  Reset returns nil.
+\* Reset, the third select: err := <-done.  Reset returns nil, or
+\* ErrStreamStopped with the error of a failed flush.  Before #1377 done
+\* carried no error and Reset returned nil for both.
 ResetDone ==
     /\ p = "rwait"
     /\ rdone
-    /\ okButFailed' = (okButFailed \/ resetFailed)
-    /\ Return("ok")
+    /\ IF resetFailed /\ ~Before1377
+       THEN Return("failed") /\ UNCHANGED okButFailed
+       ELSE Return("ok") /\ okButFailed' = (okButFailed \/ resetFailed)
     /\ UNCHANGED <<w, job, pend, audioVars, evQ, exitVars, closeVars, rdone,
                    gone, failed, resetFailed, errQueued, sentOnClosed,
                    sentAfterError, mixed>>
@@ -510,7 +565,7 @@ Abandon ==
 \* Steps of the worker that are certain to be taken once they can be.
 WorkerStep ==
     \/ DecodeOk \/ EmitSend \/ EmitDrop \/ ResetClear \/ ResetAck
-    \/ ExitEvents \/ ExitRelease \/ ExitDone
+    \/ CloseDrain \/ ExitEvents \/ ExitRelease \/ ExitDone
 
 ProducerStep == FeedSend \/ ProducerStopped \/ ProducerClosed \/ ProducerCtx \/ ResetDone
 
@@ -570,13 +625,20 @@ CloseWaitsForWorker ==
 \* 20.8.2: "Keep close idempotent".  closeC is closed by one caller only.
 CloseOnce == Cardinality({c \in Closers : cpc[c] = "first"}) <= 1
 
+\* Reset waits for the worker's answer or for its own context, and no
+\* longer for s.doneC: a worker that took a Reset answers it before it
+\* exits, also when the flush fails or Close cuts the reset short.
+ResetAnswered ==
+    p = "rwait" /\ w \in {"exit1", "exit2", "exit3", "done"} => rdone
+
 \* The buffer holds audio from before an applied Reset only if a batch was
 \* still queued when the worker took that Reset.  (Where the model's
 \* bookkeeping for ResetIsolatesAudio is consistent.)
 StaleBounded == inStale <= inQ
 
 -----------------------------------------------------------------------------
-(* Rules the code is known to break; BuckyStreamKnown.cfg lists them. *)
+(* Rules that failed before Kronk #1377.  BuckyStream.cfg checks them on  *)
+(* the current code; BuckyStreamKnown.cfg keeps the traces of the old.    *)
 
 \* Reset: "Reset clears the audio buffer and rolling linguistic context so
 \* the same Stream can begin a fresh logical session".  No decode after a

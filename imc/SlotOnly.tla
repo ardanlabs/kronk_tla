@@ -24,6 +24,12 @@
 (* between two reads of the request context.  Assign is fillSlots for one  *)
 (* job: selectIdleSlot, startSlot and continueStartSlot.                   *)
 (*                                                                         *)
+(* selectIdleSlot changed in Kronk 581c33c3 (issue 1366).  EmptyFirst      *)
+(* TRUE is that rule: while an empty slot is idle, a slot that holds a     *)
+(* history is taken only by a request that matches the whole stable input  *)
+(* of that history.  EmptyFirst FALSE is the rule of Kronk 033df590, kept  *)
+(* for the recorded trace in SlotOnlyKnown.cfg.                            *)
+(*                                                                         *)
 (* Left out on purpose: drafters and the reasoning recovery point          *)
 (* (rewind is off with either, and SystemSeed.tla has the drafter); the    *)
 (* queue bound and the order of pending jobs; parked deliveries and the    *)
@@ -48,11 +54,14 @@ CONSTANTS
     \* @type: Int;
     MaxPlans,     \* bound: requests planned in one run
     \* @type: Set(Bool);
-    RewindModes   \* TRUE: canRewindResident (full attention, no drafter)
+    RewindModes,  \* TRUE: canRewindResident (full attention, no drafter)
+    \* @type: Bool;
+    EmptyFirst    \* TRUE: selectIdleSlot of Kronk 581c33c3; FALSE: 033df590
 
 ASSUME /\ NSlots \in Nat \ {0}
        /\ Convs \in Nat \ {0} /\ Turns \in Nat \ {0} /\ MaxPlans \in Nat
        /\ RewindModes \subseteq BOOLEAN /\ RewindModes # {}
+       /\ EmptyFirst \in BOOLEAN
 
 VARIABLES
     \* @type: Int -> {seq: Int, rec: Int, busy: Bool};
@@ -64,10 +73,20 @@ VARIABLES
     rewind,   \* fixed for a run
     \* @type: Int;
     left,     \* requests still to plan
+    \* @type: Int;
+    newest,   \* the idle slot whose history was stored last, 0 if none
     \* @type: Bool;
-    taken     \* history: see IdleHistoryKept
+    taken,    \* history: see IdleHistoryKept
+    \* @type: Bool;
+    skipped,  \* history: see OwnHistoryUsed
+    \* @type: Bool;
+    dropped   \* history: see NewestHistoryKept
 
-vars == <<slot, job, rewind, left, taken>>
+vars == <<slot, job, rewind, left, newest, taken, skipped, dropped>>
+
+\* The history variables, for the steps that leave them alone.
+\* @type: <<Bool, Bool, Bool>>;
+hist == <<taken, skipped, dropped>>
 
 Slots == 1..NSlots
 
@@ -112,14 +131,16 @@ TypeOK ==
                          cancelled : BOOLEAN]]
     /\ rewind \in BOOLEAN
     /\ left \in 0..MaxPlans
-    /\ taken \in BOOLEAN
+    /\ newest \in 0..NSlots
+    /\ taken \in BOOLEAN /\ skipped \in BOOLEAN /\ dropped \in BOOLEAN
 
 Init ==
     /\ slot = [s \in Slots |-> EmptySlot]
     /\ job = [j \in Jobs |-> IdleJob]
     /\ rewind \in RewindModes
     /\ left = MaxPlans
-    /\ taken = FALSE
+    /\ newest = 0
+    /\ taken = FALSE /\ skipped = FALSE /\ dropped = FALSE
 
 -----------------------------------------------------------------------------
 \* prepareCacheAndPrompt and submitToBatchEngine.  The planner touches no
@@ -130,13 +151,13 @@ Plan(j, k, g) ==
     /\ job' = [job EXCEPT ![j] = [IdleJob EXCEPT !.pc = "queued", !.kind = k,
                                                  !.tgt = g]]
     /\ left' = left - 1
-    /\ UNCHANGED <<slot, rewind, taken>>
+    /\ UNCHANGED <<slot, rewind, newest, hist>>
 
 \* failJob: cancelled in the queue, or the engine is stopping.
 Abandon(j) ==
     /\ job[j].pc = "queued"
     /\ job' = [job EXCEPT ![j] = IdleJob]
-    /\ UNCHANGED <<slot, rewind, left, taken>>
+    /\ UNCHANGED <<slot, rewind, left, newest, hist>>
 
 \* slotAvailable.
 Idle == {s \in Slots : ~slot[s].busy}
@@ -151,18 +172,39 @@ Match(j, s) ==
         ELSE IF c # slot[s].rec /\ ~rewind THEN 0
         ELSE c
 
-\* selectIdleSlot: cmp.Or(reusable, continuation, empty, first).  The first
-\* slot with the longest usable prefix wins.  A continuation needs a planned
-\* restore position, which a resident-only plan never has.
+\* residentSequence.stableTokens: the stable input of the request that left
+\* the history, which ends one token before its prompt did.
+Stable(k) == IF k <= 1 THEN k ELSE k - 1
+
+\* The 581c33c3 test for keeping a request on a populated slot while an
+\* empty one is idle: the usable match reaches the resident's whole stable
+\* input (match.position >= resident.stableTokens).  The next turn of the
+\* conversation and a repeat of its last request pass.  A request that
+\* shares less does not: another conversation, or the same conversation
+\* after a change before the end of its previous input.
+Continues(j, s) ==
+    /\ Match(j, s) > 0
+    /\ Lvl(Match(j, s)) >= Lvl(Stable(slot[s].rec))
+
+\* selectIdleSlot.  Each candidate is the first slot with the longest
+\* usable prefix of its kind.  033df590: cmp.Or(reusable, continuation,
+\* empty, first).  581c33c3: while an empty slot is idle, cmp.Or(
+\* continuation, empty); with none, the old order.  The session
+\* continuation needs a planned restore position, which a resident-only
+\* plan never has.
 Choice(j) ==
     LET len(s)   == Lvl(Match(j, s))
-        reusable == {s \in Idle : /\ len(s) > 0
-                                  /\ \A t \in Idle : \/ len(t) < len(s)
-                                                     \/ len(t) = len(s) /\ s <= t}
+        longest(S) ==
+            {s \in S : \A t \in S :
+                 len(t) < len(s) \/ (len(t) = len(s) /\ s <= t)}
+        reusable == longest({s \in Idle : len(s) > 0})
+        cont     == longest({s \in Idle : Continues(j, s)})
         empty    == {s \in Idle : /\ slot[s].rec = 0
                                   /\ \A t \in Idle : slot[t].rec = 0 => s <= t}
         first    == {s \in Idle : \A t \in Idle : s <= t}
-    IN  IF reusable # {} THEN reusable
+    IN  IF EmptyFirst /\ empty # {}
+        THEN (IF cont # {} THEN cont ELSE empty)
+        ELSE IF reusable # {} THEN reusable
         ELSE IF empty # {} THEN empty
         ELSE first
 
@@ -183,6 +225,14 @@ Assign(j, rw) ==
          LET p == Match(j, s)
          IN  /\ taken' = (taken \/ (/\ Foreign(j, s)
                                     /\ \E t \in Idle : slot[t].rec = 0))
+             /\ skipped' = (skipped \/ \E t \in Idle :
+                                          /\ Match(j, t) > Sys
+                                          /\ Lvl(Match(j, t)) > Lvl(p))
+             /\ dropped' = (dropped \/
+                   (/\ job[j].kind = "text" /\ Foreign(j, s) /\ newest = s
+                    /\ \E t \in Idle : /\ Foreign(j, t)
+                                       /\ ConvOf(slot[t].rec) # ConvOf(slot[s].rec)))
+             /\ newest' = (IF newest = s THEN 0 ELSE newest)
              /\ IF p > 0 /\ rw
                 THEN /\ slot' = [slot EXCEPT ![s] = [seq |-> p, rec |-> 0,
                                                      busy |-> TRUE]]
@@ -203,7 +253,7 @@ Fill(j) ==
     /\ job[j].pc = "fill" /\ ~job[j].cancelled
     /\ slot' = [slot EXCEPT ![job[j].at].seq = job[j].tgt]
     /\ job' = [job EXCEPT ![j].pc = "gen"]
-    /\ UNCHANGED <<rewind, left, taken>>
+    /\ UNCHANGED <<rewind, left, newest, hist>>
 
 \* A start that fails after the slot was chosen, a failed decode or a
 \* cancelled prefill: finishSlot, and finishResidentSequence clears.
@@ -211,7 +261,7 @@ FillEnd(j) ==
     /\ job[j].pc = "fill"
     /\ slot' = [slot EXCEPT ![job[j].at] = EmptySlot]
     /\ job' = [job EXCEPT ![j] = IdleJob]
-    /\ UNCHANGED <<rewind, left, taken>>
+    /\ UNCHANGED <<rewind, left, newest, hist>>
 
 \* finishSlot.  finishResidentSequence keeps the sequence only for a
 \* delivered, uncancelled text request whose decoded history reaches the
@@ -223,14 +273,15 @@ Finish(j, retain) ==
                       IF kept THEN [seq |-> job[j].tgt + 1,
                                     rec |-> job[j].tgt + 1, busy |-> FALSE]
                       ELSE EmptySlot]
+        /\ newest' = (IF kept THEN job[j].at ELSE newest)
         /\ job' = [job EXCEPT ![j] = IdleJob]
-        /\ UNCHANGED <<rewind, left, taken>>
+        /\ UNCHANGED <<rewind, left, hist>>
 
 \* The client goes away or the deadline passes.
 Cancel(j) ==
     /\ job[j].pc # "idle" /\ ~job[j].cancelled
     /\ job' = [job EXCEPT ![j].cancelled = TRUE]
-    /\ UNCHANGED <<slot, rewind, left, taken>>
+    /\ UNCHANGED <<slot, rewind, left, newest, hist>>
 
 Next ==
     \E j \in Jobs :
@@ -273,8 +324,42 @@ ResidentIsNative ==
 \* request is not given a slot that holds another conversation's history
 \* while an empty slot is idle.
 \*
-\* Violated when the model can rewind (RewindModes has TRUE): two prompts
-\* always share their first tokens, so selectIdleSlot counts the other
-\* conversation's slot as reusable and prefers it to the empty one.
+\* Holds with EmptyFirst (Kronk 581c33c3).  Violated with the rule of
+\* 033df590 when the model can rewind (RewindModes has TRUE): two prompts
+\* always share their first tokens, so selectIdleSlot counted the other
+\* conversation's slot as reusable and preferred it to the empty one
+\* (Kronk issue 1366; SlotOnlyKnown.cfg).
 IdleHistoryKept == ~taken
+
+\* fillSlots: "Prefer the idle slot with the longest usable resident
+\* prefix", and manual 5.7: "When no available slot can resume the prompt,
+\* Kronk processes it from the beginning."  A request is not started on a
+\* slot where it reuses less than an idle slot holds of its own
+\* conversation.  More than the shared prefix is its own history here.
+\*
+\* Holds with the rule of 033df590.  Violated with EmptyFirst when the
+\* model can rewind: a request shares most of its conversation's history
+\* but not the whole previous input (in the Go code, the last message was
+\* edited, an earlier turn is asked again, or the template renders the
+\* previous input differently once a message follows it).  Its own slot
+\* could be cut back to the shared part, but the match is below
+\* stableTokens, so the request goes to the empty slot and is processed
+\* from the first token.  The old history stays on its slot.
+OwnHistoryUsed == ~skipped
+
+\* No Kronk document states this one; it records what the unchanged order
+\* costs once no slot is empty.  Of two idle slots that hold the histories
+\* of two other conversations, a text request is not given the one stored
+\* last.
+\*
+\* Violated under both rules.  Every foreign history matches the shared
+\* first tokens, and the first slot with the longest match wins, whatever
+\* its age; when the model cannot rewind nothing matches and the first
+\* slot wins.  Conversations A and B finish on slots 1 and 2, A last.  C
+\* starts and takes slot 1.  A's next turn takes slot 1 back from C, and
+\* C's next turn does the same to A: A and C process their whole prompts
+\* every turn while B's history, which nobody asks for, stays on slot 2.
+\* A slot is empty again only after a request that fails, is cancelled or
+\* cannot leave a resident.
+NewestHistoryKept == ~dropped
 =============================================================================

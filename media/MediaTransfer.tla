@@ -536,14 +536,20 @@ ReturnMedia ==
                    pend, last, kv, torn, cancelled>>
 
 \* decodeBatch, commitBatch and consumeTargetOutputs. A failed decode
-\* finishes every slot and skips the isolated slot.
+\* skips the isolated slot. failBatch finishes the slots with rows in a
+\* batch llama rejected (ret -1 or 1; the owner of a media contribution
+\* counts even when its rows are only in the native batch), and every
+\* active slot after any other failure. The isolated slot has no rows in
+\* the tray, so a rejected batch leaves it for the next one.
 Decode ==
     /\ pc = "decode"
     /\ LET b == Render(tray)
        IN  /\ tray' = b
            /\ \/ /\ DecodeCanFail
-                 /\ slot' = [s \in Slots |->
-                               IF slot[s].active THEN Fin(slot[s], "decode") ELSE slot[s]]
+                 /\ \E all \in BOOLEAN :
+                      slot' = [s \in Slots |->
+                                 IF slot[s].active /\ (all \/ staged[s].n > 0)
+                                 THEN Fin(slot[s], "decode") ELSE slot[s]]
                  /\ pc' = "begin"
                  /\ UNCHANGED <<last, kv, torn>>
               \/ /\ last' = [rows |-> b.native, want |-> promised, live |-> Backed(b.native),

@@ -36,6 +36,18 @@ Jobs ==
           /\ pc[r] = "enqOk" /\ res[r] = "none" =>
                  r \in Range(queue) \cup Range(active) \cup EntryJobs
 
+\* A job the engine can still reach has no answer yet. With the handle's
+\* counter in the context, such a job is either waited for or holds the
+\* count its caller left behind; without it no job holds one.
+Counts ==
+    /\ \A r \in Range(queue) \cup Range(active) \cup EntryJobs : res[r] = "none"
+    /\ \A r \in Requests :
+          /\ held[r] => Keyed
+          /\ pc[r] \in {"idle", "opAdd", "opChk", "submit", "enqueue", "enqErr"}
+             => res[r] = "none" /\ ~held[r]
+    /\ Keyed => \A r \in Range(queue) \cup Range(active) \cup EntryJobs :
+                    pc[r] \in {"enqOk", "wait"} \/ held[r]
+
 \* terminate holds the failed schedule and the rest of the active jobs
 \* until it has closed admission; no other path brings it a job.
 Ownership ==
@@ -74,6 +86,7 @@ IndInv ==
     /\ active \in UpToTwo(Requests)
     /\ entries \in UpToTwo(Inputs)
     /\ Jobs
+    /\ Counts
     /\ Ownership
     /\ Shutdown
     /\ Progress
@@ -90,6 +103,8 @@ IndInv ==
     /\ FatalStopsWork
     /\ FatalMeansClosed
     /\ QuiescentClean
+    /\ JobCountReturned
+    /\ Keyed => ActiveCoversNativeWork
     /\ StopMeansExited
     /\ NoUseAfterFree
     /\ UnloadMeansIdle
