@@ -151,20 +151,23 @@ Match(j, s) ==
         ELSE IF c # slot[s].rec /\ ~rewind THEN 0
         ELSE c
 
-\* selectIdleSlot: cmp.Or(reusable, continuation, empty, first).  The first
-\* slot with the longest usable prefix wins.  A continuation needs a planned
-\* restore position, which a resident-only plan never has.
+\* resident.stableTokens: the stable input of the request that left the
+\* record, which ends where its answer starts.
+Stable(s) == slot[s].rec - 1
+
+\* selectIdleSlot without a RAM copy.  While an empty slot is idle, only a
+\* continuation is preferred to it: a resident whose whole stable input the
+\* request matches.  With no empty slot any idle slot will do.  The longest
+\* usable prefix wins, then the first slot.
 Choice(j) ==
-    LET len(s)   == Lvl(Match(j, s))
-        reusable == {s \in Idle : /\ len(s) > 0
-                                  /\ \A t \in Idle : \/ len(t) < len(s)
-                                                     \/ len(t) = len(s) /\ s <= t}
-        empty    == {s \in Idle : /\ slot[s].rec = 0
-                                  /\ \A t \in Idle : slot[t].rec = 0 => s <= t}
-        first    == {s \in Idle : \A t \in Idle : s <= t}
-    IN  IF reusable # {} THEN reusable
-        ELSE IF empty # {} THEN empty
-        ELSE first
+    LET len(s)       == Lvl(Match(j, s))
+        empty        == {s \in Idle : slot[s].rec = 0}
+        continuation == {s \in Idle : len(s) > 0 /\ len(s) >= Lvl(Stable(s))}
+        from         == IF empty = {} THEN Idle
+                        ELSE IF continuation # {} THEN continuation
+                        ELSE empty
+    IN  {s \in from : \A t \in from : \/ len(t) < len(s)
+                                      \/ len(t) = len(s) /\ s <= t}
 
 \* Slot s holds the history of a conversation other than the one asking.
 Foreign(j, s) ==
@@ -273,8 +276,8 @@ ResidentIsNative ==
 \* request is not given a slot that holds another conversation's history
 \* while an empty slot is idle.
 \*
-\* Violated when the model can rewind (RewindModes has TRUE): two prompts
-\* always share their first tokens, so selectIdleSlot counts the other
-\* conversation's slot as reusable and prefers it to the empty one.
+\* Two prompts always share their first tokens, so when the model can rewind
+\* the other conversation's slot is reusable too.  Kronk 033df590 preferred
+\* it to the empty one (issue 1366, fixed in Kronk PR 1376).
 IdleHistoryKept == ~taken
 =============================================================================
